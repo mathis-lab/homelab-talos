@@ -1,0 +1,28 @@
+# Droits de la CI de déploiement des briques infra (.github/workflows/kube-deploy.yml).
+#
+# Le runner GitHub de mathis-lab/homelab-talos (main uniquement) rejoint le tailnet en nœud éphémère tag:ci-admin
+# (identité fédérée OIDC dédiée, PAS le tag:ci partagé par toutes les CI) ; l'API server
+# proxy de l'operator Tailscale l'impersonne dans le groupe `talos-infra-deployers` (grant dans
+# kube/tailscale/acl-policy.jsonc).
+#
+# APPLIQUÉ PAR UN ADMIN, jamais par la CI :
+#   kubectl apply -f kube/deploy/ci-deployer.yaml
+#
+# Pourquoi cluster-admin : les briques infra posent des objets cluster-wide (PriorityClass, ClusterIssuer,
+# ClusterRoleBinding, Namespace) et, à terme, des releases Helm (Secrets de release, CRDs, RBAC des charts). Un rôle
+# borné serait à réécrire à chaque brique, sans gain réel : pouvoir poser un ClusterRoleBinding, c'est déjà être admin.
+# Le verrou est en amont : tag:ci-admin n'est délivré qu'au workflow de main de ce repo (sujet OIDC borné).
+# Sert toutes les briques, kube/systems et kube/mcp compris (anciens groupes bornés talos-systems-deployers et
+# talos-mcp-deployers supprimés le 2026-12-21).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: talos-infra-deployers
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: Group
+    name: talos-infra-deployers
+    apiGroup: rbac.authorization.k8s.io

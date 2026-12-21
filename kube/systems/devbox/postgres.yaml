@@ -1,0 +1,77 @@
+# Postgres de dev de la devbox — CloudNativePG (opérateur : kube/cloudnative-pg).
+#
+# Bases de travail des projets de dev (warehouse = dbt, ml, etl) : tests
+# pytest, `dbt run`, données de test. Rien de prod ici. Joignable depuis la devbox SEULE
+# (postgres-networkpolicy.yaml), aucune exposition tailnet.
+#
+# Même majeure que les Postgres CNPG du cluster (postgresql:18) → mêmes comportements SQL.
+# Identifiants : Secret `devbox-pg-app` (user `app`), généré par CNPG, recopié à la main
+# dans `devbox-secrets` (DEVBOX_PG_URL, sans base : ajouter /<base>) — cf. README § Secrets.
+#
+# Déployé par la CI kube-deploy (kustomization.yaml, brique systems de kube/deploy).
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: devbox-pg
+  namespace: dev
+spec:
+  instances: 1 # → 3 une fois multi-node (base de dev : 1 suffira sans doute toujours)
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.4 # épinglé ; bump = changement dédié
+  # Sous la devbox (devbox-critical) : sans la devbox, ce Postgres ne sert à rien.
+  priorityClassName: systems-important
+  storage:
+    storageClass: longhorn
+    # Agrandir = modifier ici (CNPG étend le PVC en ligne, Longhorn le permet).
+    size: 100Gi
+  resources:
+    requests:
+      cpu: 100m
+      # Pic mesuré ~120Mi sur 30 j (2026-10-29). Plancher imposé par le webhook
+      # CNPG : request >= shared_buffers (512MB) sinon le Cluster est refusé.
+      memory: 512Mi
+    limits:
+      memory: 2Gi
+  postgresql:
+    parameters:
+      # ~25 % de la limit ; dbt sur des tables moyennes, pas de charge concurrente.
+      shared_buffers: 512MB
+      work_mem: 32MB
+      max_connections: "100"
+  bootstrap:
+    initdb:
+      database: warehouse
+      owner: app # Secret devbox-pg-app (username, password, uri vers warehouse)
+  managed:
+    roles:
+      # `app` est créé par initdb ; on lui ajoute CREATEDB (les fixtures de tests créent
+      # / suppriment des bases). Même mot de passe : celui du Secret généré par CNPG.
+      - name: app
+        ensure: present
+        login: true
+        createdb: true
+        passwordSecret:
+          name: devbox-pg-app
+---
+# Une base par repo (CRD Database, opérateur >= 1.25). databaseReclaimPolicy par défaut
+# `retain` : supprimer l'objet ne supprime PAS la base.
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: devbox-pg-ml
+  namespace: dev
+spec:
+  name: ml
+  owner: app
+  cluster:
+    name: devbox-pg
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: devbox-pg-etl
+  namespace: dev
+spec:
+  name: etl
+  owner: app
+  cluster:
+    name: devbox-pg

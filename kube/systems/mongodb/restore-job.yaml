@@ -1,0 +1,65 @@
+# Job mongorestore in-cluster — lit le dump sur le PVC mongo-restore-staging.
+#
+# Prérequis : dump copié sur le PVC ET pod mongo-restore-staging supprimé (RWO).
+# Mot de passe : secret mongodb-admin-password (déjà créé au déploiement).
+#
+# Adapter RESTORE_PATH / les flags mongorestore dans spec.template.spec.containers[0]
+# (cf. README). Ré-appliquer après édition ; supprimer le Job précédent si besoin :
+#   kubectl -n mongodb delete job mongo-restore
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mongo-restore
+  namespace: mongodb
+  labels:
+    app: mongo-restore
+    role: job
+spec:
+  ttlSecondsAfterFinished: 86400
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: mongo-restore
+        role: job
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: restore
+          # Aligné sur spec.version de mongodb.yaml (8.0.23).
+          image: mongo:8.0.23
+          env:
+            - name: MONGODB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mongodb-admin-password
+                  key: password
+            # Chemin du dump sur le PVC (dossier mongodump --gzip, ou archive extraite).
+            - name: RESTORE_PATH
+              value: "/staging/dump"
+          command:
+            - /bin/bash
+            - -ec
+            - |
+              set -euo pipefail
+              URI="mongodb://admin:${MONGODB_PASSWORD}@mongodb-0.mongodb-svc.mongodb.svc.cluster.local:27017,mongodb-1.mongodb-svc.mongodb.svc.cluster.local:27017,mongodb-2.mongodb-svc.mongodb.svc.cluster.local:27017/?replicaSet=mongodb&authSource=admin"
+              RESTORE_PATH="${RESTORE_PATH:-/staging/dump}"
+              if [[ ! -d "$RESTORE_PATH" ]]; then
+                echo "ERREUR: $RESTORE_PATH introuvable sur le PVC. Vérifier kubectl cp et RESTORE_PATH." >&2
+                exit 1
+              fi
+              echo "Restore depuis ${RESTORE_PATH} (writeConcern w:1, URI interne replica set)…"
+              exec mongorestore \
+                --uri="$URI" \
+                --writeConcern='{w:1}' \
+                --numInsertionWorkersPerCollection=4 \
+                --gzip \
+                "$RESTORE_PATH"
+          volumeMounts:
+            - name: staging
+              mountPath: /staging
+      volumes:
+        - name: staging
+          persistentVolumeClaim:
+            claimName: mongo-restore-staging

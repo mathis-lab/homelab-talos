@@ -1,0 +1,11 @@
+# Manifests de status réappliqués à chaque merge sur main (.github/workflows/kube-deploy.yml,
+# via ../kustomization.yaml). À la main : kube/systems/deploy.sh apply status
+# Tout nouveau manifest de l'app doit être ajouté ici, sinon la CI ne le voit pas.
+# Image (./app) : buildée au merge, tag figé par ../deploy.sh (jamais latest).
+# ClusterRole/ClusterRoleBinding status-reader : retirés par ../kustomization.yaml (RBAC
+# cluster-wide, appliqué par un admin uniquement).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - status.yaml
+  - networkpolicy.yaml

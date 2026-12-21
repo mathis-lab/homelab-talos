@@ -1,0 +1,40 @@
+# Tailscale Kubernetes Operator — values Helm (homelab).
+#
+# Installe l'operator + API server proxy en mode AUTH (impersonation identité tailnet).
+# Doc : kube/tailscale/README.md
+#
+# Prérequis console Tailscale (Access controls) :
+#   "tagOwners": {
+#     "tag:k8s-operator": [],
+#     "tag:k8s": ["tag:k8s-operator"]
+#   }
+#
+# OAuth client (Trust credentials) : Devices Core, Auth Keys, Services — write
+# Tag : tag:k8s-operator
+#
+# OAuth : Secret operator-oauth (client_id, client_secret) créé AVANT helm — cf. README.md.
+# Ne pas renseigner oauth.clientId/clientSecret ici (le chart recréerait un Secret).
+#
+# Install :
+#   helm repo add tailscale https://pkgs.tailscale.com/helmcharts
+#   helm upgrade --install tailscale-operator tailscale/tailscale-operator \
+#     -n tailscale --create-namespace --version 1.102.4 \
+#     -f kube/tailscale/tailscale-operator-values.yaml \
+#     --wait
+#
+# Version épinglée (1.102.4 ; ≥ 1.102.4 requis pour TS-2026-007 / TS-2026-008).
+# La bumper via kube/tailscale/UPGRADE.md — jamais d'upgrade implicite vers « latest ».
+
+oauth: {}
+
+operatorConfig:
+  hostname: k8s-operator-homelab
+  # Priorité de survie (cf. ../priorityclasses) : l'operator = control-plane de
+  # l'accès tailnet. /!\ Ne couvre PAS les PROXIES générés (le chart n'expose pas
+  # priorityClassName sous proxyConfig) — il faudrait une ProxyClass.
+  priorityClassName: cluster-infra
+
+# API server proxy in-process (mode auth) : kubectl via identité tailnet + RBAC.
+# Prérequis : HTTPS activé sur le tailnet + grants ACL (acl-policy.jsonc).
+apiServerProxyConfig:
+  mode: "true"

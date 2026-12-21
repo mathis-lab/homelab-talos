@@ -1,0 +1,152 @@
+# Isolation réseau de la devbox — CiliumNetworkPolicy (default-deny + allowlist).
+#
+# POURQUOI : la devbox exécute du code arbitraire (toi, Claude Code, `npm install` de
+# dépendances tierces). Elle ne doit PAS pouvoir pivoter dans le cluster : ni le
+# kube-apiserver, ni les nodes, ni le monitoring, ni Longhorn. Elle ne voit QUE ses
+# bases (Mongo, Redis, son Postgres devbox-pg), Ollama, les projets legidata (Postgres + API) et portfolio (home),
+# le DNS interne et internet. En entrée : SSH via le tailnet, et le navigateur MCP sur les
+# plages d'apps 3000-3009, 5173-5179 (fronts) et 4000-4009 (API).
+#
+#   kubectl apply -f kube/systems/devbox/networkpolicy.yaml
+#
+# Spécifier `ingress` ET `egress` bascule le pod en default-deny dans LES DEUX sens.
+# CNP (et pas NetworkPolicy vanilla) : les entités `world` / `host` expriment
+# « internet oui / cluster non » sans hardcoder de CIDR. CRD fournie par Cilium.
+#
+# Diagnostic d'un flux bloqué :
+#   kubectl -n kube-system exec ds/cilium -- hubble observe --namespace dev --verdict DROPPED --last 50
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: devbox-isolation
+  namespace: dev
+spec:
+  endpointSelector:
+    matchLabels:
+      app: devbox
+
+  ingress:
+    # 1) SSH depuis le tailnet — UNIQUEMENT le proxy Tailscale créé pour CE namespace
+    #    (Service devbox-ssh-ts). Le contrôle d'accès des HUMAINS se fait dans l'ACL
+    #    tailnet (grant tcp:22 → tag:k8s-devbox, admins only).
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: tailscale
+            k8s:tailscale.com/managed: "true"
+            k8s:tailscale.com/parent-resource-ns: dev
+      toPorts:
+        - ports:
+            - port: "22"
+              protocol: TCP
+    # 2) Navigateur MCP (../../mcp-browser) : voir les apps lancées dans la devbox, sur TROIS plages
+    #    réservées seulement (fronts 3000-3009, 5173-5179 = Vite ; API 4000-4009). Pas le 22. Le pendant (egress) est dans la CNP
+    #    playwright-mcp. L'app doit écouter sur 0.0.0.0 (pas 127.0.0.1) : voir le README.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: mcp-browser
+            app.kubernetes.io/name: playwright-mcp
+      toPorts:
+        - ports:
+            - port: "3000"
+              endPort: 3009
+              protocol: TCP
+            - port: "5173"
+              endPort: 5179
+              protocol: TCP
+            # API (:4000, :4001…).
+            - port: "4000"
+              endPort: 4009
+              protocol: TCP
+    # 3) Sondes liveness/readiness du kubelet (node local).
+    - fromEntities:
+        - host
+
+  egress:
+    # 1) DNS interne (CoreDNS).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    # 2) MongoDB (ns mongodb) — port 27017 seulement (pas l'exporter, pas mongo-express).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: mongodb
+            k8s:app: mongodb-svc
+      toPorts:
+        - ports:
+            - port: "27017"
+              protocol: TCP
+    # 3) Redis (ns redis).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: redis
+            k8s:app: redis
+      toPorts:
+        - ports:
+            - port: "6379"
+              protocol: TCP
+    # 4) Ollama (ns ollama) — LLM local.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ollama
+            k8s:app: ollama
+      toPorts:
+        - ports:
+            - port: "11434"
+              protocol: TCP
+    # 5) Projet legidata (ns legidata, repo mathis-lab/legidata-opendata) : Postgres (5432) pour
+    #    explorer les tables raw_* / marts et lancer dbt, API (8000) pour la tester.
+    #    Il faut aussi l'entrée côté legidata (CNP legidata-pg / legidata-api de ce repo-là).
+    #    Identifiants : URI du Secret CNPG `legidata-pg-app`, copiée à la main (README).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: legidata
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
+            - port: "8000"
+              protocol: TCP
+    # 5 bis) Projet portfolio (ns portfolio, repo mathis-lab/fuel-watch) : la home (API GraphQL + front,
+    #    4000) pour la tester. L'entrée correspondante est dans la CNP home de ce repo-là.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: portfolio
+            app.kubernetes.io/name: home
+      toPorts:
+        - ports:
+            - port: "4000"
+              protocol: TCP
+    # 6) Postgres de dev de la devbox (postgres.yaml, CNPG, même ns). L'entrée est ouverte
+    #    côté base par postgres-networkpolicy.yaml.
+    - toEndpoints:
+        - matchLabels:
+            cnpg.io/cluster: devbox-pg
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
+    # 7) Internet : GitHub (HTTPS + SSH), registres npm/pip, apt, API Anthropic.
+    #    `world` = tout ce qui est HORS cluster → exclut les nodes (host/remote-node),
+    #    le kube-apiserver et les autres pods. Ports bornés.
+    #    ⚠️ `world` inclut le LAN (box, autres machines du réseau local). Pour le
+    #    fermer aussi, ajouter `toCIDRSet: [{cidr: 0.0.0.0/0, except: [192.168.1.0/24]}]`
+    #    à la place de toEntities.
+    - toEntities:
+        - world
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "80"
+              protocol: TCP
+            - port: "22"
+              protocol: TCP
+    # 8) (VOLONTAIREMENT ABSENT) kube-apiserver : pas de `kubectl` depuis la devbox.
+    #    L'admin cluster se fait depuis le PC, via le proxy apiserver du tailnet.

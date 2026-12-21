@@ -1,0 +1,76 @@
+# Loki en mode Monolithic (ex-« SingleBinary ») + stockage filesystem (PVC Longhorn).
+#
+# Chart : grafana-community/loki (repo https://grafana-community.github.io/helm-charts).
+# Depuis mars 2026, grafana/loki 7.x n'est plus maintenu que pour Grafana
+# Enterprise Logs ; le chart OSS vit chez grafana-community (fork de la 6.55).
+# Même release `loki`, mêmes labels de sélection → `helm upgrade` en place
+# (procédure : README.md § « Upgrade des charts 2026-10 »).
+# Le plus simple pour un mono-node : 1 seul process, pas de S3, pas de cache
+# distribué. Adapté de l'ancienne conf (SimpleScalable + S3 AWS) -> simplifié.
+#
+# Quand tu passeras à 3 nodes et voudras de la vraie HA / scalabilité, repasser
+# en deploymentMode: SimpleScalable + un object store (S3/MinIO).
+
+# `SingleBinary` est renommé `Monolithic` depuis le chart 12 (l'ancien nom marche
+# encore mais est déprécié). Les values du composant restent sous `singleBinary:`.
+deploymentMode: Monolithic
+
+loki:
+  auth_enabled: false
+  commonConfig:
+    replication_factor: 1
+  storage:
+    type: filesystem
+  schemaConfig:
+    configs:
+      - from: "2024-04-01"
+        store: tsdb
+        object_store: filesystem
+        schema: v13
+        index:
+          prefix: loki_index_
+          period: 24h
+  # Pattern ingester : alimente l'onglet « Patterns » de Logs Drilldown (Grafana).
+  pattern_ingester:
+    enabled: true
+  limits_config:
+    retention_period: 672h # 28 days retention
+    volume_enabled: true
+    allow_structured_metadata: true
+  # Purge EFFECTIVE de la rétention : sans compactor en mode rétention, Loki
+  # n'efface RIEN — retention_period seul est ignoré et le PVC grossit sans fin.
+  # delete_request_store est obligatoire dès que retention_enabled est vrai.
+  compactor:
+    retention_enabled: true
+    delete_request_store: filesystem
+
+singleBinary:
+  replicas: 1
+  # Priorité de survie (cf. ../priorityclasses) : infra ops.
+  priorityClassName: cluster-infra
+  persistence:
+    enabled: true
+    storageClass: longhorn
+    size: 20Gi
+
+# On coupe le mode "scalable" et les caches : inutiles en mono-node.
+read:
+  replicas: 0
+write:
+  replicas: 0
+backend:
+  replicas: 0
+chunksCache:
+  enabled: false
+resultsCache:
+  enabled: false
+
+# Pas de gateway nginx Loki : Alloy et Grafana tapent directement "loki:3100".
+gateway:
+  enabled: false
+
+# Extras de test / self-monitoring du chart : inutiles ici.
+lokiCanary:
+  enabled: false
+test:
+  enabled: false

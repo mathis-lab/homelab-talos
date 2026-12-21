@@ -1,0 +1,204 @@
+# Redis — cache / pub-sub pour les apps et le dev (devbox, PC via le tailnet).
+# Single-instance, dimensionnée homelab.
+#
+# Prérequis : Secret `redis-password` dans le ns `redis` (HORS git, cf. README).
+#
+# POURQUOI single-instance (pas d'opérateur, pas de Sentinel) : Redis n'est PAS une
+#   source de vérité ici (cache + bus), tout est reconstructible. Un reschedule
+#   (quelques secondes) est absorbé par les retries des clients.
+# POURQUOI l'image officielle `redis` (et pas Bitnami) : catalogue Bitnami figé en
+#   `bitnamilegacy` sans patchs de sécu depuis 2025 (cf. lesson.md #1).
+#
+# Accès :
+#   - in-cluster : redis.redis.svc.cluster.local:6379 (mot de passe requis)
+#   - tailnet    : redis.<tailnet>.ts.net:6379 (Service redis-ext, ../../tailscale/expose-tcp.yaml)
+#   Pas de TLS : le lien tailnet est déjà chiffré (WireGuard) et rien n'est exposé ailleurs.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: redis
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: redis-config
+  namespace: redis
+data:
+  redis.conf: |
+    # AOF : « warm restart » — au reschedule, le cache repart chaud.
+    dir /data
+    appendonly yes
+    appendfsync everysec
+    # RDB désactivé : l'AOF suffit (évite un second fork de dump).
+    save ""
+    # Plafond mémoire + éviction. `volatile-lru` n'évince QUE les clés AVEC TTL →
+    # ne supprime jamais par surprise une clé sans TTL (passer en `allkeys-lru` si
+    # toute la donnée est jetable).
+    # ⚠️ maxmemory = 75 % de la limite conteneur (1Gi) : marge pour le fork du
+    #    rewrite AOF + buffers clients. Monter les DEUX ensemble.
+    maxmemory 768mb
+    maxmemory-policy volatile-lru
+    # Pas de `bind` → écoute toutes interfaces (requis pour le Service). Garde-fous :
+    # `requirepass` (injecté en CLI depuis le Secret, jamais ici) + aucune expo
+    # hors cluster/tailnet.
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  namespace: redis
+  labels:
+    app: redis
+spec:
+  serviceName: redis-headless
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      priorityClassName: systems-important # cf. ../../priorityclasses
+      # Laisse à Redis le temps de flusher l'AOF proprement à l'arrêt.
+      terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
+      # Redis 8.10 : l'entrypoint ne chowne plus /data s'il y trouve des fichiers inconnus
+      # (`lost+found` d'un volume ext4 neuf) → AOF « Permission denied ». fsGroup 1000 =
+      # gid de l'user `redis` de l'image (uid 999 / gid 1000) rend le volume inscriptible.
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      containers:
+        - name: redis
+          # Tag figé (bump = changement dédié, cf. kube/README.md § Versions).
+          image: redis:8.10.2-alpine
+          # `redis-server` en 1er arg : l'entrypoint officiel chowne /data puis drop
+          # sur l'user `redis` (non-root). `--requirepass $(REDIS_PASSWORD)` APRÈS le
+          # fichier → le mot de passe n'est jamais dans la ConfigMap.
+          args:
+            - redis-server
+            - /etc/redis/redis.conf
+            - --requirepass
+            - $(REDIS_PASSWORD)
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-password
+                  key: password
+          ports:
+            - name: redis
+              containerPort: 6379
+          # Ping AUTHENTIFIÉ. `sh -c` car K8s ne substitue pas $() dans un exec de probe.
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", 'redis-cli -a "$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG']
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", 'redis-cli -a "$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG']
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            # Request = usage réel + marge (pic mesuré 36Mi sur 30 j, 2026-10-29) ;
+            # limit 1Gi = plafond pour maxmemory (768mb = 75 %) + fork AOF. Remonter
+            # la request si le cache se remplit vraiment. CPU élastique (pas de limite).
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/redis
+            - name: data
+              mountPath: /data
+        # --- Exporter Prometheus en sidecar (ServiceMonitor plus bas) ---
+        - name: redis-exporter
+          image: oliver006/redis_exporter:v1.93.0
+          env:
+            - name: REDIS_ADDR
+              value: redis://localhost:6379
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-password
+                  key: password
+          ports:
+            - name: metrics
+              containerPort: 9121
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+      volumes:
+        - name: config
+          configMap:
+            name: redis-config
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: longhorn
+        resources:
+          requests:
+            # AOF ≈ dataset (≤ 768mb) ; le rewrite peut demander ~2× → 4Gi de marge.
+            storage: 4Gi
+---
+# Service gouvernant (headless) du StatefulSet.
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-headless
+  namespace: redis
+  labels:
+    app: redis
+spec:
+  clusterIP: None
+  selector:
+    app: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+---
+# Point d'entrée in-cluster : redis.redis.svc.cluster.local:6379
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: redis
+  labels:
+    app: redis
+spec:
+  selector:
+    app: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+    - name: metrics
+      port: 9121
+      targetPort: metrics
+---
+# Scrape par kube-prometheus-stack (découvre tous les ServiceMonitor du cluster).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: redis
+  namespace: redis
+  labels:
+    release: kps
+spec:
+  selector:
+    matchLabels:
+      app: redis
+  endpoints:
+    - port: metrics
+      interval: 30s

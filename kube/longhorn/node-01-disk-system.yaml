@@ -1,0 +1,21 @@
+# 2e disque Longhorn de node-01 : moitié du disque système (user volume Talos
+# `longhorn-system`, cf. talos/patches/node-01-volumes.yaml).
+#
+# Merge patch du node Longhorn (pas un manifeste complet) — à appliquer avec :
+#   kubectl -n longhorn-system patch nodes.longhorn.io talos-xb1-ib5 --type=merge \
+#     --patch-file kube/longhorn/node-01-disk-system.yaml
+# Le disque existant (default-disk-1030100000000, NVMe dédié) n'est pas touché :
+# un merge patch n'ajoute que la clé `system-disk`.
+#
+# storageReserved = 10 % (en octets) d'un volume d'environ 499 GB, comme pour le
+# disque dédié (README § 7) : ajuster à 10 % de `storageMaximum` lu après coup
+# (README § 9) si la taille réelle diffère.
+spec:
+  disks:
+    system-disk:
+      path: /var/mnt/longhorn-system
+      diskType: filesystem
+      allowScheduling: true
+      evictionRequested: false
+      storageReserved: 50000000000
+      tags: []

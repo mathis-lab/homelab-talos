@@ -1,0 +1,26 @@
+# Route LAN de Jellyfin : listener `http-lan` (HTTP :8096) du Gateway dédié `jellyfin-lan`
+# (gateway.yaml de ce dossier).
+#
+# LAN seulement, PAR CONSTRUCTION de la box : elle ne redirige pas le port 8096 en
+# IPv4 (seuls 80/443 vers 192.168.1.26) et son pare-feu IPv6 n'ouvre que TCP 80/443
+# vers le node. Ne JAMAIS ajouter de redirection de port 8096 sur la box.
+#
+# La télé utilise http://192.168.1.26:8096
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: jellyfin-lan
+  namespace: jellyfin
+spec:
+  parentRefs:
+    - name: jellyfin-lan
+      namespace: jellyfin
+      sectionName: http-lan
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: jellyfin
+          port: 8096

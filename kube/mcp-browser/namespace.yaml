@@ -1,0 +1,10 @@
+# PSA restricted : pod non-root, sans capabilities ni élévation (Chromium tourne en --no-sandbox, cf. manifests).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mcp-browser
+  labels:
+    app.kubernetes.io/part-of: mcp-browser
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

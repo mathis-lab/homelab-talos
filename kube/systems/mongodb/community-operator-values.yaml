@@ -1,0 +1,29 @@
+# MongoDB Community Kubernetes Operator — values Helm.
+# Chart : mongodb/community-operator (repo https://mongodb.github.io/helm-charts)
+#
+# L'opérateur installe les CRD (dont MongoDBCommunity) et un Deployment qui
+# réconcilie les ressources MongoDBCommunity (cf. mongodb.yaml).
+#
+# Par défaut l'opérateur ne surveille QUE son propre namespace. On le laisse dans
+# le namespace `mongodb` avec la DB → simple et suffisant pour ce homelab.
+
+# On gère les CRD via le chart (réinstallées/màj à chaque upgrade).
+community-operator-crds:
+  enabled: true
+
+operator:
+  # 1 réplica suffit (l'opérateur fait du leader-election si scalé).
+  replicas: 1
+  # L'opérateur ne watch que son namespace (défaut). Pour le rendre
+  # cluster-wide un jour : watchNamespace: "*".
+  watchNamespace: mongodb
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+
+# Le chart peut créer directement une ressource MongoDBCommunity, mais on la
+# garde dans son propre fichier versionné (mongodb.yaml) pour la lisibilité.
+createResource: false

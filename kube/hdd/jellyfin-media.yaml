@@ -1,0 +1,40 @@
+# Médias de Jellyfin : /var/mnt/hdd/videos, en lecture seule.
+# Le ns `jellyfin` vient de kube/jellyfin/namespace.yaml (à appliquer avant ce fichier).
+# Le dossier `videos` doit exister sur le disque (créé par l'appli drive, cf. README).
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: jellyfin-media
+spec:
+  storageClassName: local-hdd
+  # Taille indicative (un PV local ne réserve rien) : celle du disque.
+  capacity:
+    storage: 7Ti
+  accessModes: [ReadOnlyMany]
+  persistentVolumeReclaimPolicy: Retain
+  volumeMode: Filesystem
+  claimRef:
+    namespace: jellyfin
+    name: jellyfin-media
+  local:
+    path: /var/mnt/hdd/videos
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [talos-xb1-ib5]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jellyfin-media
+  namespace: jellyfin
+spec:
+  storageClassName: local-hdd
+  volumeName: jellyfin-media
+  accessModes: [ReadOnlyMany]
+  resources:
+    requests:
+      storage: 7Ti

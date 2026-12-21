@@ -1,0 +1,118 @@
+# Isolation réseau d'OpenHands — CiliumNetworkPolicy (default-deny + allowlist).
+#
+# POURQUOI : l'agent exécute dans CE pod le code qu'il écrit (pas de sandbox par
+# conversation, cf. values.yaml) et installe des dépendances tierces. Même modèle que
+# la devbox : il voit le LLM, le DNS et internet — pas le reste du cluster.
+#
+#   kubectl apply -f kube/systems/openhands/networkpolicy.yaml
+#
+# Diagnostic d'un flux bloqué :
+#   kubectl -n kube-system exec ds/cilium -- hubble observe --namespace openhands --verdict DROPPED --last 50
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: openhands-isolation
+  namespace: openhands
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/instance: openhands
+
+  ingress:
+    # 1) UI depuis le tailnet — UNIQUEMENT le proxy de l'Ingress Tailscale de CE ns.
+    #    Le contrôle d'accès des humains se fait dans l'ACL (tag:k8s → admins only).
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: tailscale
+            k8s:tailscale.com/managed: "true"
+            k8s:tailscale.com/parent-resource-ns: openhands
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+    # 2) Jobs de seed (llm-profiles.yaml, agent-setup.yaml) : API de l'agent-server.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: openhands
+            k8s:app: openhands-llm-profiles
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: openhands
+            k8s:app: openhands-agent-setup
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+    # 3) Navigateur du connecteur Claude (../../mcp-browser, derrière Pomerium/OAuth) :
+    #    même UI que via le tailnet, joint par le Service interne.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: mcp-browser
+            app.kubernetes.io/name: playwright-mcp
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+    # 4) Sondes du kubelet (node local).
+    - fromEntities:
+        - host
+
+  egress:
+    # 1) DNS interne (CoreDNS).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    # 2) LLM : passerelle vers l'Ollama du PC (ollama-pc.yaml), et l'Ollama du
+    #    cluster (petits modèles, GPU 6 Go) si on veut basculer dessus.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ollama
+            k8s:app: ollama-pc-http
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ollama
+            k8s:app: ollama
+      toPorts:
+        - ports:
+            - port: "11434"
+              protocol: TCP
+    # 3) Internet : GitHub (HTTPS + SSH), registres npm/pip, docs.
+    #    ⚠️ `world` inclut le LAN (cf. devbox/networkpolicy.yaml pour le fermer).
+    - toEntities:
+        - world
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "80"
+              protocol: TCP
+            - port: "22"
+              protocol: TCP
+    # 4) MCP Grafana (../../mcp-monitoring), en lecture seule : le serveur est joint EN DIRECT.
+    #    Les autres MCP (agent-setup.yaml) passent par Pomerium, en OAuth, via `world:443` ci-dessus :
+    #    jamais de flux direct vers un serveur MCP en écriture, ouvert sans auth à tout le code du pod.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: mcp-monitoring
+            app.kubernetes.io/name: mcp-grafana
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+    # 5) Traces OpenTelemetry vers Langfuse (../../langfuse, ingestion OTLP sur le web :3000).
+    #    Pendant côté Langfuse : entrée openhands dans kube/langfuse/networkpolicy.yaml.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: langfuse
+            app.kubernetes.io/name: langfuse
+            app.kubernetes.io/component: web
+      toPorts:
+        - ports:
+            - port: "3000"
+              protocol: TCP
+    # 6) (VOLONTAIREMENT ABSENT) kube-apiserver, bases (MongoDB/Redis), monitoring, MCP kube.

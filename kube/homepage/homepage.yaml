@@ -1,0 +1,268 @@
+# Homepage — portail / lanceur de dashboards (gethomepage.dev).
+#
+# Page d'accueil avec tuiles vers les backoffices du homelab.
+# Exposée via Tailscale Ingress : https://home.<tailnet>.ts.net
+# Config statique (pas d'auto-discovery).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: homepage
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: homepage-config
+  namespace: homepage
+data:
+  settings.yaml: |
+    title: Homelab — Portail
+    theme: dark
+    headerStyle: clean
+    layout:
+      Monitoring:
+        style: row
+        columns: 3
+      Infra:
+        style: row
+        columns: 3
+      Apps:
+        style: row
+        columns: 3
+      Accès TCP / SSH:
+        style: row
+        columns: 3
+      Connecteurs Claude:
+        style: row
+        columns: 3
+
+  # ⚠️ Inventaire EXHAUSTIF des apps accessibles du cluster : toute app ajoutée /
+  # renommée / retirée (Ingress Tailscale, Service tailscale.com/expose, route
+  # publique) DOIT être reflétée ici dans la même PR (cf. CLAUDE.md § Homepage).
+  services.yaml: |
+    - Monitoring:
+        - Status:
+            href: https://status.tailnet-xxxx.ts.net
+            description: État du cluster en une page (nodes, pods, stockage, alertes)
+            icon: mdi-monitor-dashboard
+        - Grafana:
+            href: https://grafana.tailnet-xxxx.ts.net
+            description: Métriques, logs (Loki), traces (Tempo), profils (Pyroscope)
+            icon: grafana.png
+        - Prometheus:
+            href: https://prometheus.tailnet-xxxx.ts.net
+            description: Métriques brutes, targets, alerts
+            icon: prometheus.png
+        - Alertmanager:
+            href: https://alertmanager.tailnet-xxxx.ts.net
+            description: Alertes et silences
+            icon: alertmanager.png
+        - ntfy:
+            href: https://ntfy.tailnet-xxxx.ts.net
+            description: Notifications push (destinataire des alertes)
+            icon: ntfy.png
+        - Langfuse:
+            href: https://langfuse.tailnet-xxxx.ts.net
+            description: Traces des agents LLM (questions, appels au modèle et aux outils, coûts)
+            icon: langfuse.png
+        - MLflow (Fuel Watch):
+            href: https://fuel-mlflow.tailnet-xxxx.ts.net
+            description: Entraînements et registre de la prévision J+7 de Fuel Watch, admins (repo mathis-lab/fuel-watch)
+            icon: mdi-flask-outline
+    - Infra:
+        - Longhorn:
+            href: https://longhorn.tailnet-xxxx.ts.net
+            description: Stockage bloc distribué
+            icon: longhorn.png
+        - Hubble:
+            href: https://hubble.tailnet-xxxx.ts.net
+            description: Flux réseau Cilium (L3/L7)
+            icon: cilium.png
+        - Mongo Express:
+            href: https://mongo-express.tailnet-xxxx.ts.net
+            description: Admin web MongoDB (replica set)
+            icon: mongodb.png
+    - Apps:
+        - Ollama:
+            href: https://ollama.tailnet-xxxx.ts.net
+            description: API LLM locale (GPU)
+            icon: ollama.png
+        - Jellyfin:
+            href: https://jellyfin.tailnet-xxxx.ts.net
+            description: Films et séries (GPU NVENC) ; télé sur le LAN via http://192.168.1.26:8096
+            icon: jellyfin.png
+        - OpenHands:
+            href: https://openhands.tailnet-xxxx.ts.net
+            description: Agent de code (Qwen3.6 sur le GPU du PC)
+            icon: mdi-robot-outline
+        - opencode:
+            href: https://opencode.tailnet-xxxx.ts.net
+            description: Agent de code open source (Qwen4 sur le GPU du PC, user opencode)
+            icon: mdi-console-line
+        - n8n:
+            href: https://n8n.tailnet-xxxx.ts.net
+            description: Automatisation de workflows
+            icon: n8n.png
+        - Legidata:
+            href: https://legidata.tailnet-xxxx.ts.net
+            description: Parcours parlementaire et versions des lois (repo mathis-lab/legidata-opendata)
+            icon: mdi-scale-balance
+        - Portfolio:
+            href: https://portfolio.tailnet-xxxx.ts.net
+            description: Home du portfolio, API GraphQL sur /graphql (repo mathis-lab/fuel-watch)
+            icon: mdi-account-box-outline
+        - Demo:
+            href: https://demo.mathis-garcia.fr
+            description: App demo — route publique, sans auth
+            icon: mdi-web
+    # Pas d'UI web : tuiles informatives (pas de href), l'adresse est dans la description.
+    - Accès TCP / SSH:
+        - Devbox:
+            description: ssh -A dev@devbox.tailnet-xxxx.ts.net (admins only)
+            icon: mdi-console
+        - MongoDB:
+            description: mongodb-0.tailnet-xxxx.ts.net:27017 (TLS, replica set)
+            icon: mongodb.png
+        - Redis:
+            description: redis.tailnet-xxxx.ts.net:6379
+            icon: redis.png
+        - Drive (Samba):
+            description: \\samba.tailnet-xxxx.ts.net\drive (HDD 8 To, admins only)
+            icon: mdi-harddisk
+    # Connecteurs MCP distants (routes publiques, OAuth Google via Pomerium, kube/mcp-auth) : à ajouter dans
+    # claude.ai → Connecteurs, pas à ouvrir dans un navigateur (401 sans jeton) → pas de href.
+    - Connecteurs Claude:
+        - MCP Kubernetes:
+            description: https://mcp-kube.mathis-garcia.fr/mcp (kubectl, écriture)
+            icon: kubernetes.png
+        - MCP Grafana:
+            description: https://mcp-monitoring.mathis-garcia.fr/mcp (lecture)
+            icon: grafana.png
+        - MCP Navigateur:
+            description: https://mcp-browser.mathis-garcia.fr/mcp (Chromium, UIs du cluster)
+            icon: mdi-web-box
+        - MCP n8n:
+            description: https://mcp-n8n.mathis-garcia.fr/mcp (workflows « Available in MCP »)
+            icon: n8n.png
+        - MCP DNS OVH:
+            description: https://mcp-dns.mathis-garcia.fr/mcp (zones DNS OVH du compte, écriture)
+            icon: si-ovh
+        - MCP Fuel Watch:
+            description: https://mcp-fuel.mathis-garcia.fr/mcp (prix des carburants, lecture)
+            icon: mdi-gas-station
+        - MCP Legidata:
+            description: https://mcp-legidata.mathis-garcia.fr/mcp (parcours des lois, lecture)
+            icon: mdi-scale-balance
+        - MCP Legidata SQL:
+            description: https://mcp-legidata-sql.mathis-garcia.fr/mcp (SQL sur la base legidata, lecture)
+            icon: mdi-database-search
+
+  widgets.yaml: |
+    - greeting:
+        text_size: xl
+        text: Homelab
+    - datetime:
+        format:
+          dateStyle: short
+          timeStyle: short
+
+  bookmarks.yaml: |
+    - Cluster:
+        - Talos docs:
+            - abbr: TA
+              href: https://www.talos.dev/
+
+  docker.yaml: ""
+  kubernetes.yaml: ""
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: homepage
+  namespace: homepage
+  labels:
+    app: homepage
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: homepage
+  template:
+    metadata:
+      labels:
+        app: homepage
+    spec:
+      containers:
+        - name: homepage
+          image: ghcr.io/gethomepage/homepage:latest
+          ports:
+            - containerPort: 3000
+          env:
+            # Host(s) autorisés (anti rebind DNS) — doit correspondre au Host
+            # envoyé par l'Ingress Tailscale (voir kube/tailscale/ingress-dashboards.yaml),
+            # + le Service interne pour le navigateur du connecteur Claude (kube/mcp-browser).
+            - name: HOMEPAGE_ALLOWED_HOSTS
+              value: home.tailnet-xxxx.ts.net,homepage.homepage.svc.cluster.local:3000
+          volumeMounts:
+            - name: config
+              mountPath: /app/config/settings.yaml
+              subPath: settings.yaml
+              readOnly: true
+            - name: config
+              mountPath: /app/config/services.yaml
+              subPath: services.yaml
+              readOnly: true
+            - name: config
+              mountPath: /app/config/widgets.yaml
+              subPath: widgets.yaml
+              readOnly: true
+            - name: config
+              mountPath: /app/config/bookmarks.yaml
+              subPath: bookmarks.yaml
+              readOnly: true
+            - name: config
+              mountPath: /app/config/docker.yaml
+              subPath: docker.yaml
+              readOnly: true
+            - name: config
+              mountPath: /app/config/kubernetes.yaml
+              subPath: kubernetes.yaml
+              readOnly: true
+            # ConfigMap = RO : Homepage écrit ses logs ici au runtime.
+            - name: logs
+              mountPath: /app/config/logs
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 3000
+              # La sonde envoie sinon `Host: <podIP>:3000`, rejeté (400) par la
+              # validation HOMEPAGE_ALLOWED_HOSTS des versions récentes de l'image.
+              httpHeaders:
+                - name: Host
+                  value: home.tailnet-xxxx.ts.net
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: homepage-config
+        - name: logs
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: homepage
+  namespace: homepage
+  labels:
+    app: homepage
+spec:
+  selector:
+    app: homepage
+  ports:
+    - port: 3000
+      targetPort: 3000

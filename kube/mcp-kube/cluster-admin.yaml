@@ -1,0 +1,19 @@
+# ⚠️ Élève le ServiceAccount mcp-kube en cluster-admin : TOUT le cluster, tous namespaces (monitoring, dev,
+# longhorn-system, kube-system…), Secrets, RBAC, nodes, CRDs, Gateway/HTTPRoute compris.
+# Les rôles bornés de ./rbac.yaml restent en place (redondants tant que ce binding existe) : revenir aux droits
+# bornés = `kubectl delete -f kube/mcp-kube/cluster-admin.yaml`, rien d'autre à réappliquer.
+#
+# Restent comme garde-fous, hors RBAC : `denied_resources` Secret côté serveur (kubernetes-mcp-server.yaml),
+# pas de toolset helm, accès limité au compte Google admin. `pods_exec` est AUTORISÉ (shell dans tout pod).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: mcp-kube-cluster-admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: ServiceAccount
+    name: mcp-kube
+    namespace: mcp-kube

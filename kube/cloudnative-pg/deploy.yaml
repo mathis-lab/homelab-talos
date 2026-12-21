@@ -1,0 +1,12 @@
+# Déploiement CI de la brique (kube/deploy/README.md) : appliqué au merge sur main par kube-deploy.yml.
+# Bump de l'opérateur = PR dédiée (chart = dernier patch seulement, cf. README).
+mode: auto
+pre:
+  - namespace.yaml
+helm:
+  - release: cnpg
+    namespace: cnpg-system
+    chart: cnpg/cloudnative-pg
+    repo: https://cloudnative-pg.github.io/charts
+    version: 0.29.0
+    values: [cloudnative-pg-values.yaml]

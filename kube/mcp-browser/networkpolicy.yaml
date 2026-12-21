@@ -1,0 +1,178 @@
+# Chaîne MCP : Gateway → Pomerium (../mcp-auth) → playwright-mcp → UIs web du cluster.
+# Entrée : Pomerium seul. Sortie : DNS + les backends des Ingress Tailscale (../tailscale/ingress-dashboards.yaml),
+# un bloc par UI, ports du POD (après traduction du Service). Ni internet, ni LAN, ni kube-apiserver, ni bases
+# de données en TCP brut, ni les autres serveurs MCP.
+#
+# Nouvelle UI sur le tailnet → l'ajouter ici ET dans --allowed-origins (./playwright-mcp.yaml) ET dans la
+# table du README. Si l'UI a sa propre CNP (ex. OpenHands), lui ouvrir l'entrée depuis mcp-browser.
+# Diagnostic : kubectl -n kube-system exec ds/cilium -- hubble observe --namespace mcp-browser --verdict DROPPED --last 50
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: playwright-mcp
+  namespace: mcp-browser
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: playwright-mcp
+      app.kubernetes.io/instance: playwright-mcp
+  ingress:
+    # Pomerium partagé des connecteurs Claude (../mcp-auth). Pas d'entrée `host` : sondes en exec.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: mcp-auth
+            app.kubernetes.io/name: pomerium
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    # Home (portail).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: homepage
+            app: homepage
+      toPorts:
+        - ports:
+            - port: "3000"
+              protocol: TCP
+    # Grafana (kps).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: monitoring
+            app.kubernetes.io/name: grafana
+            app.kubernetes.io/instance: kps
+      toPorts:
+        - ports:
+            - port: "3000"
+              protocol: TCP
+    # Prometheus.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: monitoring
+            app.kubernetes.io/name: prometheus
+      toPorts:
+        - ports:
+            - port: "9090"
+              protocol: TCP
+    # Alertmanager.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: monitoring
+            app.kubernetes.io/name: alertmanager
+      toPorts:
+        - ports:
+            - port: "9093"
+              protocol: TCP
+    # ntfy.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: monitoring
+            app: ntfy
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+    # Longhorn UI.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: longhorn-system
+            app: longhorn-ui
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+    # Hubble UI.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: hubble-ui
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP
+    # Mongo Express (basic auth de l'app ; la base elle-même, 27017, reste fermée).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: mongodb
+            app: mongo-express
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP
+    # Ollama du cluster (API HTTP).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ollama
+            app: ollama
+      toPorts:
+        - ports:
+            - port: "11434"
+              protocol: TCP
+    # OpenHands (sa CNP openhands-isolation accepte mcp-browser en retour).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: openhands
+            app.kubernetes.io/instance: openhands
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+    # Demo (le backend, sans passer par le Gateway public).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: demo
+            app: web
+      toPorts:
+        - ports:
+            - port: "80"
+              protocol: TCP
+    # Legidata (ns legidata, repo mathis-lab/legidata-opendata) : l'API sert aussi le front. Sa CNP legidata-api
+    # accepte mcp-browser en retour (port du pod 8000, Service legidata-api:80).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: legidata
+            app.kubernetes.io/name: legidata-api
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+    # Portfolio (ns portfolio, repo mathis-lab/fuel-watch) : l'API sert aussi le front. Sa CNP home
+    # accepte mcp-browser en retour (port du pod 4000, Service home:80).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: portfolio
+            app.kubernetes.io/name: home
+      toPorts:
+        - ports:
+            - port: "4000"
+              protocol: TCP
+    # Apps en dev sur la devbox (ns dev) : trois plages réservées, fronts 3000-3009 et 5173-5179 (Vite), API 4000-4009,
+    # pas sshd (22). La CNP devbox-isolation
+    # (../systems/devbox/networkpolicy.yaml) accepte mcp-browser en retour sur ces mêmes plages.
+    # Les origines de --allowed-origins (./playwright-mcp.yaml) sont listées port par port, à garder alignées.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: dev
+            app: devbox
+      toPorts:
+        - ports:
+            - port: "3000"
+              endPort: 3009
+              protocol: TCP
+            - port: "5173"
+              endPort: 5179
+              protocol: TCP
+            - port: "4000"
+              endPort: 4009
+              protocol: TCP

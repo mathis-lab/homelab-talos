@@ -1,0 +1,74 @@
+# PriorityClasses du cluster — hiérarchie de SURVIE des pods.
+#
+# Deux mécanismes Kubernetes se combinent (ne pas les confondre) :
+#   - PriorityClass + preemption = arbitrage SCHEDULER : si le node est plein (ou,
+#     en multi-node, qu'un node crash et que ses pods doivent être reschedulés), un
+#     pod prioritaire ÉVINCE (preempt) des pods moins prioritaires pour se caser.
+#   - QoS (déduite de requests/limits) = arbitrage KUBELET : sous pression mémoire
+#     d'un node, on tue BestEffort > Burstable(au-delà des requests) > Guaranteed ;
+#     à QoS égale, la PRIORITÉ départage qui part en premier. La priorité agit donc
+#     sur LES DEUX mécanismes.
+#
+# Hiérarchie complète (du plus protégé au moins protégé) :
+#   system-node-critical      2000001000   (built-in K8s — composants vitaux node)
+#   system-cluster-critical   2000000000   (built-in K8s — composants vitaux cluster)
+#   longhorn-critical         1000000000   (shippé par le chart Longhorn)
+#   mongodb-critical               100000   ← ICI : la base de données
+#   devbox-critical                 50000   ← ICI : la devbox (cœur du repo, poste de dev)
+#   systems-important               10000   ← ICI : workloads applicatifs systems/*
+#   cluster-infra                    5000   ← ICI : infra ops (monitoring, ntfy, tailscale)
+#   (aucune classe = 0)                 0   homepage, mongo-express… (sacrifiés en 1er)
+#
+# devbox-critical : la devbox est LE poste de travail (Claude Code, builds).
+# Juste SOUS mongodb (elle dépend de la base, pas l'inverse : sacrifier mongod
+# pour la devbox lui couperait sa DB de dev), mais AU-DESSUS des autres apps
+# systems/* (redis, ollama, demo) qui se relancent sans perte de contexte.
+#
+# IMPORTANT : mongodb est SOUS longhorn-critical, à dessein — mongod dépend des
+# volumes Longhorn. Sacrifier le stockage pour sauver la DB reviendrait à lui
+# couper le disque sous les pieds. Le stockage doit survivre à la base.
+#
+# cluster-infra : les « yeux » (monitoring,
+# alerting) et l'« accès » (tailscale) passent AVANT le vrac jetable, mais APRÈS les
+# workloads systems/* — sur un homelab, ce sont les apps qu'on veut garder. Pour
+# privilégier l'accès/monitoring aux apps, remonter la valeur entre 10000 et 50000.
+# (metrics-server garde system-cluster-critical, défaut de son chart : on ne
+# rétrograde pas une APIService agrégée.)
+#
+# Pas de globalDefault : tout ce qui n'a pas de priorityClassName reste à 0
+# (= candidat à l'eviction en premier), ce qui est le comportement voulu pour
+# les workloads jetables (homepage, mongo-express).
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: mongodb-critical
+value: 100000
+globalDefault: false
+# PreemptLowerPriority (défaut) : autorise mongod à évincer des pods moins
+# prioritaires si le node est saturé. C'est ce qu'on veut pour une DB critique.
+description: "Base de données MongoDB (replica set) — workload critique stateful."
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: devbox-critical
+value: 50000
+globalDefault: false
+description: "Devbox (poste de dev SSH + Claude Code) — sous mongodb-critical, au-dessus des autres workloads systems/*."
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: systems-important
+value: 10000
+globalDefault: false
+description: "Workloads applicatifs systems/* (redis, ollama, demo, postgres)."
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: cluster-infra
+value: 5000
+globalDefault: false
+description: "Infra ops — monitoring (Prometheus/Grafana/Loki/Tempo/Alloy/Pyroscope), alerting (ntfy), tailscale (accès). Sous systems-important, au-dessus des workloads sans classe (0)."

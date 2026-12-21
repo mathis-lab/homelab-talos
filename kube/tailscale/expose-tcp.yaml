@@ -1,0 +1,159 @@
+# Exposition TCP/L4 sur le tailnet (operator Tailscale, mode kernel).
+#
+# Contrairement aux Ingress (HTTP/L7, userspace), ces Services annotés
+# `tailscale.com/expose: "true"` créent un proxy TCP privilégié dans le ns
+# `tailscale` → DNAT iptables vers la ClusterIP backend.
+#
+# Prérequis :
+#   - operator installé (cf. README.md)
+#   - ns `tailscale` en PSA privileged (namespace.yaml)
+#   - ACL : ports autorisés par tag (cf. acl-policy.jsonc)
+#
+# Vérifier les proxies :
+#   kubectl -n tailscale get sts,pods
+#
+# ⚠️ Le tailnet est la voie d'accès à tout le cluster (seule exception publique : la
+#    demo via le Gateway) : aucun NodePort / LoadBalancer (cf. kube/README.md § Exposition).
+# ⚠️ `tailscale.com/hostname` et `tailscale.com/tags` ne sont lus qu'à la création
+#    du proxy : pour les changer, supprimer puis recréer le Service (lesson.md #10).
+---
+# Devbox SSH (kube/systems/devbox) — port 22 standard sur le tailnet.
+#   ssh dev@devbox.<tailnet>.ts.net
+# Tag DÉDIÉ tag:k8s-devbox (admins only) : la devbox contient tes identifiants (token
+# Claude, agent SSH forwardé) → pas question de l'ouvrir à group:homelab-users.
+apiVersion: v1
+kind: Service
+metadata:
+  name: devbox-ssh-ts
+  namespace: dev
+  labels:
+    app: devbox
+  annotations:
+    tailscale.com/expose: "true"
+    tailscale.com/hostname: "devbox"
+    tailscale.com/tags: "tag:k8s-devbox"
+spec:
+  type: ClusterIP
+  selector:
+    app: devbox
+  ports:
+    - name: ssh
+      port: 22
+      targetPort: ssh
+---
+# Samba (kube/systems/samba) — drive perso sur le HDD, port SMB 445.
+#   Windows : \\samba.<tailnet>.ts.net\drive   macOS/Linux : smb://samba.<tailnet>.ts.net/drive
+# Tag tag:k8s (admins only) : fichiers personnels, pas pour group:homelab-users.
+# ⚠️ ACL tailnet : tcp:445 vers tag:k8s (cf. acl-policy.jsonc).
+apiVersion: v1
+kind: Service
+metadata:
+  name: samba-ext
+  namespace: samba
+  labels:
+    app: samba
+  annotations:
+    tailscale.com/expose: "true"
+    tailscale.com/hostname: "samba"
+    tailscale.com/tags: "tag:k8s"
+spec:
+  type: ClusterIP
+  selector:
+    app: samba
+  ports:
+    - name: smb
+      port: 445
+      targetPort: smb
+---
+# MongoDB — un device tailnet par membre (kube/systems/mongodb/mongodb.yaml).
+#
+# On NE peut PAS utiliser un Ingress tailscale (HTTP/L7) : MongoDB est du TCP brut.
+# Proxy TCP (L4) → le TLS Mongo passe de bout en bout, SNI préservé (split-horizon).
+#
+# Un Service par membre (label statefulset.kubernetes.io/pod-name) →
+# mongodb-0/-1/-2.<tailnet>.ts.net:27017.
+#
+# ⚠️ Ces hostnames DOIVENT correspondre à replicaSetHorizons.tailscale (mongodb.yaml)
+#    et aux SAN du cert (tls.yaml).
+# ⚠️ ACL tailnet : tcp:27017 vers tag:k8s-systems (cf. acl-policy.jsonc).
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongodb-0-ext
+  namespace: mongodb
+  annotations:
+    tailscale.com/expose: "true"
+    tailscale.com/hostname: "mongodb-0"
+    tailscale.com/tags: "tag:k8s-systems"
+spec:
+  type: ClusterIP
+  selector:
+    statefulset.kubernetes.io/pod-name: mongodb-0
+  ports:
+    - name: mongodb
+      port: 27017
+      targetPort: 27017
+---
+# ⚠️ TEMPORAIRE — MongoDB mono-membre (members: 1, cf. mongodb.yaml) : mongodb-1/-2
+# n'existent pas → Services sans endpoints, proxies tailnet fantômes. Désactivés.
+# Un `kubectl apply` ne supprime PAS un Service retiré du fichier : suppression
+# manuelle documentée dans README.md (§ Étape 3b).
+# Retour à 3 membres : décommenter EN MÊME TEMPS que les horizons de mongodb.yaml
+# (même nombre de membres / horizons / Services ext à chaque étape).
+# apiVersion: v1
+# kind: Service
+# metadata:
+#   name: mongodb-1-ext
+#   namespace: mongodb
+#   annotations:
+#     tailscale.com/expose: "true"
+#     tailscale.com/hostname: "mongodb-1"
+#     tailscale.com/tags: "tag:k8s-systems"
+# spec:
+#   type: ClusterIP
+#   selector:
+#     statefulset.kubernetes.io/pod-name: mongodb-1
+#   ports:
+#     - name: mongodb
+#       port: 27017
+#       targetPort: 27017
+# ---
+# apiVersion: v1
+# kind: Service
+# metadata:
+#   name: mongodb-2-ext
+#   namespace: mongodb
+#   annotations:
+#     tailscale.com/expose: "true"
+#     tailscale.com/hostname: "mongodb-2"
+#     tailscale.com/tags: "tag:k8s-systems"
+# spec:
+#   type: ClusterIP
+#   selector:
+#     statefulset.kubernetes.io/pod-name: mongodb-2
+#   ports:
+#     - name: mongodb
+#       port: 27017
+#       targetPort: 27017
+---
+# Redis (kube/systems/redis) — redis-cli / clients depuis le PC.
+#   redis-cli -h redis.<tailnet>.ts.net -a "$REDIS_PASSWORD" ping
+# Pas de TLS Redis : le lien tailnet est chiffré (WireGuard) de bout en bout jusqu'au
+# proxy, puis trafic intra-cluster.
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-ext
+  namespace: redis
+  annotations:
+    tailscale.com/expose: "true"
+    tailscale.com/hostname: "redis"
+    tailscale.com/tags: "tag:k8s-systems"
+spec:
+  type: ClusterIP
+  selector:
+    app: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: 6379

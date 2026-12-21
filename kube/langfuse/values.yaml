@@ -1,0 +1,196 @@
+# Langfuse — values Helm (chart officiel langfuse/langfuse, cf. README.md).
+#
+# Traces des agents LLM du homelab (premier client : l'agent de la home du portfolio,
+# repo mathis-lab/fuel-watch, systems/agent). Mono-node : 1 réplica partout, Keeper à 1.
+#
+# Stockages :
+#   - Postgres  : CNPG `langfuse-pg` (postgres.yaml), PAS le sous-chart groundhog2k
+#                 (convention du cluster : Postgres = CloudNativePG).
+#   - ClickHouse: ClickHouseCluster + KeeperCluster rendus par le chart, créés par
+#                 l'opérateur ClickHouse (../clickhouse-operator).
+#   - Valkey    : sous-chart officiel valkey-io/valkey (file d'attente du worker).
+#   - S3        : sous-chart SeaweedFS en allInOne (MinIO n'est plus distribué) ; seul
+#                 l'upload des événements est utilisé (ni médias ni exports, cf. plus bas).
+#
+# Identifiants : les trois secrets applicatifs (salt, clé de chiffrement, NextAuth) et
+# l'initialisation (org, projet, clés API, compte admin) viennent de Secrets créés à la
+# main (README § Secrets). Ceux de ClickHouse, Valkey et SeaweedFS sont générés par le
+# chart au premier install (lookup, `helm.sh/resource-policy: keep`) : seules des machines
+# les lisent.
+
+langfuse:
+  logging:
+    format: json
+
+  # Secret `langfuse` (README § Secrets). Les régénérer casse les clés API (salt) et rend
+  # illisibles les données chiffrées (encryptionKey) : à reporter dans secrets.txt.
+  salt:
+    secretKeyRef:
+      name: langfuse
+      key: salt
+  encryptionKey:
+    secretKeyRef:
+      name: langfuse
+      key: encryption-key
+  nextauth:
+    url: https://langfuse.tailnet-xxxx.ts.net
+    secret:
+      secretKeyRef:
+        name: langfuse
+        key: nextauth-secret
+
+  features:
+    # Rien ne sort du homelab.
+    telemetryEnabled: false
+    # Comptes créés par l'init (Secret langfuse-init), pas d'inscription libre.
+    signUpDisabled: true
+
+  # Org, projet, clés API du projet et compte admin, créés au démarrage s'ils n'existent pas
+  # (variables LANGFUSE_INIT_*, README § Secrets). Les clés sont recopiées côté portfolio.
+  additionalEnvFrom:
+    - secretRef:
+        name: langfuse-init
+
+  priorityClassName: cluster-infra
+  # Pas de jeton ServiceAccount : Langfuse ne parle pas à l'API Kubernetes.
+  serviceAccount:
+    automountServiceAccountToken: false
+
+  # PSA restricted (namespace.yaml). UID explicite : les images déclarent un USER nommé
+  # (nextjs / expressjs, uid 1001), que le kubelet ne sait pas vérifier pour runAsNonRoot.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1001
+    runAsGroup: 1001
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: [ALL]
+
+  image:
+    # Tag figé par la version du chart (appVersion) ; pas de re-pull à chaque restart.
+    pullPolicy: IfNotPresent
+
+  web:
+    resources:
+      requests:
+        cpu: 100m
+        memory: 512Mi
+      limits:
+        memory: 1536Mi
+    # 1 réplica : un PDB maxUnavailable 1 (défaut du chart) ne bloque pas les drains.
+  worker:
+    resources:
+      requests:
+        cpu: 100m
+        memory: 512Mi
+      limits:
+        memory: 1536Mi
+
+# Postgres CNPG (postgres.yaml) : Service -rw, user/base `langfuse`, mot de passe dans le
+# Secret `langfuse-pg-app` généré par CNPG. Migrations Prisma au démarrage du web.
+postgresql:
+  deploy: false
+  host: langfuse-pg-rw
+  port: 5432
+  auth:
+    username: langfuse
+    database: langfuse
+    existingSecret: langfuse-pg-app
+    secretKeys:
+      userPasswordKey: password
+
+redis:
+  deploy: true
+  priorityClassName: cluster-infra
+  dataStorage:
+    requestedSize: 2Gi
+    className: longhorn
+  resources:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: [ALL]
+    runAsNonRoot: true
+
+clickhouse:
+  deploy: true
+  cluster:
+    replicas: 1 # → 2-3 une fois multi-node (avec Keeper à 3)
+    priorityClassName: cluster-infra
+    storage:
+      size: 20Gi # quelques Go de traces par an au trafic du portfolio ; agrandir ici
+      className: longhorn
+    resources:
+      requests:
+        cpu: 250m
+        memory: 1Gi
+      limits:
+        memory: 3Gi
+    logger:
+      level: warning
+  keeper:
+    replicas: 1 # impair ; 3 une fois multi-node
+    priorityClassName: cluster-infra
+    storage:
+      size: 2Gi
+      className: longhorn
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        memory: 512Mi
+    logger:
+      level: warning
+
+s3:
+  deploy: true
+  # Les agents n'envoient pas de médias, et les exports passent par l'UI : seul l'upload
+  # des événements (obligatoire) reste. Sans médias, aucun navigateur n'a à joindre S3.
+  batchExport:
+    enabled: false
+  mediaUpload:
+    enabled: false
+  allInOne:
+    priorityClassName: cluster-infra
+    data:
+      size: 10Gi
+      storageClass: longhorn
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        memory: 1Gi
+    podSecurityContext: &seaweedfsPodSecurity
+      enabled: true
+      runAsNonRoot: true
+      runAsUser: 1000
+      runAsGroup: 1000
+      fsGroup: 1000
+      seccompProfile:
+        type: RuntimeDefault
+    containerSecurityContext: &seaweedfsSecurity
+      enabled: true
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: [ALL]
+  # Le hook de création du bucket (Job post-install) prend les contextes du filer, désactivé.
+  filer:
+    podSecurityContext: *seaweedfsPodSecurity
+    containerSecurityContext: *seaweedfsSecurity
+
+# Globals du sous-chart SeaweedFS. Pas de ClusterRole (droits d'écriture sur les pods de
+# tout le cluster, inutiles en allInOne) ni de jeton ServiceAccount.
+global:
+  seaweedfs:
+    createClusterRole: false
+    automountServiceAccountToken: false

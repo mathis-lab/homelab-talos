@@ -1,0 +1,8 @@
+cluster:
+  network:
+    # On désactive le CNI par défaut (flannel) : Cilium devient le CNI.
+    cni:
+      name: none
+  # On désactive kube-proxy : Cilium le remplace (kubeProxyReplacement).
+  proxy:
+    disabled: true

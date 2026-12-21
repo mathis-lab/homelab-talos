@@ -1,0 +1,12 @@
+# Manifests de devbox réappliqués à chaque merge sur main (.github/workflows/kube-deploy.yml,
+# via ../kustomization.yaml). À la main : kube/systems/deploy.sh apply devbox
+# Tout nouveau manifest de l'app doit être ajouté ici, sinon la CI ne le voit pas.
+# Image (./image) : buildée au merge, tag figé par ../deploy.sh (jamais latest).
+# Ne redémarre que si l'image ou le manifest change (sessions SSH coupées alors).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - devbox.yaml
+  - networkpolicy.yaml
+  - postgres.yaml
+  - postgres-networkpolicy.yaml

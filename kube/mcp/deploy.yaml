@@ -1,0 +1,13 @@
+# Déploiement CI des connecteurs Claude (MCP) et d'ops-toolbox (kube/deploy/README.md) : au merge sur main par
+# kube-deploy.yml, si un fichier non .md de kube/mcp/, kube/mcp-*/ ou kube/ops-toolbox/ change.
+# À la main, une brique : kube/mcp/deploy.sh apply <brique> (wrapper, KUSTOMIZE_DIR=kube/<brique>).
+mode: auto
+paths:
+  - kube/mcp-
+  - kube/ops-toolbox/
+kustomize: .
+images:
+  - app: mcp-dns
+    context: kube/mcp-dns/app
+  - app: ops-toolbox
+    context: kube/ops-toolbox/image

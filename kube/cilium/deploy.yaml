@@ -1,0 +1,14 @@
+# Déploiement de la brique (kube/deploy/README.md).
+# LOCAL : jamais par la CI. Cilium est le CNI : un upgrade raté coupe le réseau du cluster, donc aussi la CI
+# (tailnet → operator Tailscale) au moment où il faudrait corriger. Depuis le PC admin, fenêtre annoncée :
+#   kube/deploy/deploy.sh diff cilium                  # aperçu (lecture seule, DEPLOY_ALL=1 pour inclure local)
+#   DEPLOY_ALL=1 kube/deploy/deploy.sh apply cilium    # helm diff puis helm upgrade --rollback-on-failure
+# Prérequis manuels d'un bump (README) : CRDs Gateway API, pré-vol de minor.
+mode: local
+helm:
+  - release: cilium
+    namespace: kube-system
+    chart: cilium/cilium
+    repo: https://helm.cilium.io/
+    version: 1.20.4
+    values: [cilium-values.yaml]

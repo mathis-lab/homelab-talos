@@ -1,0 +1,93 @@
+# Mongo Express — UI web d'administration MongoDB.
+#
+# Se connecte au replica set EN INTERNE, en clair (TLS en mode optional côté
+# serveur → pas de cert à fournir), via l'URI seed-list (suit le primary courant).
+# Exposition : Ingress Tailscale L7 (../../tailscale/ingress-dashboards.yaml) →
+# https://mongo-express.<tailnet>.ts.net. Lien aussi dans la Homepage.
+#
+# Prérequis : MongoDB déployé (mongodb.yaml) + 2 secrets (cf. README) :
+#   - mongodb-admin-password : mot de passe du user admin (déjà créé pour Mongo)
+#   - mongo-express          : basic-auth de l'UI (username + password)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mongo-express
+  namespace: mongodb
+  labels:
+    app: mongo-express
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mongo-express
+  template:
+    metadata:
+      labels:
+        app: mongo-express
+    spec:
+      containers:
+        - name: mongo-express
+          image: mongo-express:1.0.2 # tag à figer (cf. README)
+          ports:
+            - containerPort: 8081
+              name: http
+          env:
+            # Mot de passe admin Mongo (généré en hex → URL-safe, cf. README).
+            # Défini AVANT l'URL : dans un Deployment l'ordre des env est respecté,
+            # donc $(...) est bien substitué (contrairement au StatefulSet de
+            # l'opérateur qui réordonne — cf. lesson.md).
+            - name: ME_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mongodb-admin-password
+                  key: password
+            # URI seed-list (3 membres) → mongo-express suit le primary, survit aux
+            # bascules. Plaintext (pas de tls) : TLS optional côté serveur.
+            - name: ME_CONFIG_MONGODB_URL
+              value: "mongodb://admin:$(ME_ADMIN_PASSWORD)@mongodb-0.mongodb-svc.mongodb.svc.cluster.local:27017,mongodb-1.mongodb-svc.mongodb.svc.cluster.local:27017,mongodb-2.mongodb-svc.mongodb.svc.cluster.local:27017/?replicaSet=mongodb&authSource=admin"
+            - name: ME_CONFIG_MONGODB_ENABLE_ADMIN
+              value: "true"
+            # Basic-auth de l'UI (défense en profondeur derrière Tailscale).
+            - name: ME_CONFIG_BASICAUTH_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: mongo-express
+                  key: username
+            - name: ME_CONFIG_BASICAUTH_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mongo-express
+                  key: password
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 192Mi
+          # Probe TCP : l'HTTP est protégé par basic-auth (renverrait 401).
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 30
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongo-express
+  namespace: mongodb
+  labels:
+    app: mongo-express
+spec:
+  selector:
+    app: mongo-express
+  ports:
+    - name: http
+      port: 8081
+      targetPort: http

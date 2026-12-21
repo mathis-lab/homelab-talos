@@ -1,0 +1,346 @@
+# MongoDB — replica set 3 membres via l'opérateur officiel MongoDB Community.
+#
+# Prérequis : opérateur installé (community-operator-values.yaml) + les Secrets
+# de mots de passe créés via kubectl (voir README), car ils sont HORS git.
+#
+# Ce fichier déclare :
+#   - la ressource MongoDBCommunity (l'opérateur fabrique StatefulSet + replica set)
+#   - le split-horizon (replicaSetHorizons) : horizon tailscale (seul accès externe)
+#   - un exporter Prometheus (Percona) EN SIDECAR sur chaque pod
+#   - un Service headless + un ServiceMonitor pour le kube-prometheus-stack
+#
+# Accès externe : cert-manager (tls.yaml) + expo Tailscale (../../tailscale/expose-tcp.yaml).
+# UNIQUEMENT le tailnet : l'ancien horizon `lan` (NodePort 30880, annoncé sur le
+# domaine PUBLIC mathis-garcia.fr) a été retiré — jamais de DB hors tailnet.
+---
+apiVersion: mongodbcommunity.mongodb.com/v1
+kind: MongoDBCommunity
+metadata:
+  name: mongodb
+  namespace: mongodb
+spec:
+  # ⚠️ TEMPORAIRE — descente vers 1 SEUL membre data à 16 Go, EN DEUX PHASES.
+  # L'opérateur retire les membres un par un (3→2→1) ; MongoDB exige que les
+  # horizons soient présents sur TOUS les membres à chaque étape (sinon
+  # NewReplicaSetConfigurationIncompatible). Donc nb d'entrées replicaSetHorizons
+  # == members à chaque phase. Et le node ne tient pas 2×16Gi → mémoire à 4Gi
+  # tant qu'on n'est pas à 1 membre.
+  #
+  #   PHASE 1 : members: 2 + 2 horizons + memory 4Gi (fait).
+  #   PHASE 2 (état actuel) : members: 1 + 1 horizon + memory 4Gi
+  #   (16Gi initialement, 10Gi le 2026-10-12, 4Gi le 2026-10-29 : ≤ 1,1Gi
+  #   utilisés au pic 30 j — cf. note sur mongod plus bas).
+  #
+  # Retour prod 3 membres : members: 3, restaurer les 3 horizons, memory 4Gi,
+  # ré-appliquer le PDB (à faire aussi en remontant les membres un par un,
+  # autant d'entrées horizon que de membres à chaque étape).
+  members: 1
+  type: ReplicaSet
+  version: "8.0.23"
+
+  # --- Accès externe : split-horizon tailnet (SNI TLS) ---
+  # Un horizon `tailscale` par membre — MongoDB annonce les noms de l'horizon
+  # correspondant au hostname utilisé par le client (SNI au handshake TLS) :
+  #   - tailscale : clients tailnet (expose-tcp.yaml, port 27017) — PC, Compass…
+  # In-cluster (devbox, apps) : pas de SNI externe → noms internes
+  # (*.svc.cluster.local, plaintext OK).
+  #
+  # ⚠️ Adapter le domaine du tailnet (tailnet-xxxx.ts.net).
+  # ⚠️ Aligner tls.yaml (SAN) et expose-tcp.yaml (hostnames). 1re entrée = mongodb-0.
+  # ⚠️ TEMPORAIRE — autant d'entrées que `members` (cf. note en tête de spec).
+  # PHASE 1 (members: 2) : entrées mongodb-0 ET mongodb-1 actives.
+  # PHASE 2 (members: 1) : commenter l'entrée mongodb-1, ne garder que mongodb-0.
+  replicaSetHorizons:
+    - tailscale: mongodb-0.tailnet-xxxx.ts.net:27017
+    # - tailscale: mongodb-1.tailnet-xxxx.ts.net:27017
+    # - tailscale: mongodb-2.tailnet-xxxx.ts.net:27017
+
+  security:
+    # TLS activé (requis pour le split-horizon : MongoDB choisit l'horizon via le
+    # SNI du handshake TLS). Cert + CA fournis par cert-manager (cf. tls.yaml).
+    # optional: true => mode "preferTLS" : on accepte AUSSI les connexions en clair.
+    #   - in-cluster : URI classique SANS cert (plaintext) → noms internes ;
+    #   - tailnet    : TLS + SNI tailscale → noms d'horizon tailscale (failover).
+    tls:
+      enabled: true
+      optional: true
+      certificateKeySecretRef:
+        name: mongodb-tls # secret kubernetes.io/tls (cert-manager)
+      # CA lue DIRECTEMENT depuis le secret cert-manager : mongodb-tls contient déjà
+      # la clé "ca.crt" (la CA qui a signé le cert serveur). Plus d'étape manuelle
+      # « dériver une ConfigMap mongodb-ca depuis le secret » : l'opérateur retente la
+      # validation TLS tant que cert-manager n'a pas peuplé mongodb-tls, puis avance.
+      # NB : caConfigMapRef serait IGNORÉ s'il était défini en plus.
+      caCertificateSecretRef:
+        name: mongodb-tls # Secret cert-manager — clé "ca.crt" (CA signataire)
+    authentication:
+      modes: ["SCRAM"]
+  users:
+    # Compte admin applicatif (root). L'opérateur génère un Secret de chaîne de
+    # connexion "mongodb-admin-admin" (clé connectionString.standard).
+    - name: admin
+      db: admin
+      passwordSecretRef:
+        name: mongodb-admin-password # créé via kubectl (README)
+      roles:
+        - { name: root, db: admin }
+      scramCredentialsSecretName: mongodb-admin-scram
+    # Compte dédié au monitoring (lecture seule des stats). Sert au sidecar
+    # exporter, qui s'authentifie avec le MÊME Secret de mot de passe que celui
+    # référencé ici (mongodb-monitoring-password, créé via kubectl).
+    - name: monitoring
+      db: admin
+      passwordSecretRef:
+        name: mongodb-monitoring-password # créé via kubectl (README)
+      roles:
+        - { name: clusterMonitor, db: admin }
+        - { name: read, db: local }
+        # readAnyDatabase : requis pour que le profiler-exporter lise system.profile
+        # de TOUTES les bases (system.profile = lisible avec le rôle "read").
+        - { name: readAnyDatabase, db: admin }
+      scramCredentialsSecretName: mongodb-monitoring-scram
+    # Compte de DÉVELOPPEMENT (devbox, PC via le tailnet) : lecture/écriture + admin
+    # (index, collections) sur TOUTES les bases applicatives, mais PAS root (pas de
+    # gestion des users/rôles, pas de shutdown, pas d'accès à admin/config au-delà).
+    # Secret de mot de passe créé AVANT l'apply (README) — sinon l'opérateur bloque.
+    # Chaîne de connexion générée : Secret `mongodb-dev-connection` (ns mongodb).
+    - name: dev
+      db: admin
+      passwordSecretRef:
+        name: mongodb-dev-password # créé via kubectl (README)
+      roles:
+        - { name: readWriteAnyDatabase, db: admin }
+        - { name: dbAdminAnyDatabase, db: admin }
+      scramCredentialsSecretName: mongodb-dev-scram
+      connectionStringSecretName: mongodb-dev-connection
+
+  additionalMongodConfig:
+    storage.wiredTiger.engineConfig.journalCompressor: zlib
+    # Profiling PERSISTANT (via config, pas un setProfilingLevel à rejouer) :
+    # consigne dans system.profile toute op > 100ms → lu par le profiler-exporter.
+    operationProfiling.mode: slowOp
+    operationProfiling.slowOpThresholdMs: 100
+
+  # --- Override du StatefulSet généré par l'opérateur ---
+  statefulSet:
+    spec:
+      # Stockage Longhorn : un volume "data-volume" par membre (mongodb-0/-1/-2).
+      # Le nom "data-volume" est celui utilisé par l'opérateur → on le RÉUTILISE
+      # pour ne pas créer un second volume.
+      volumeClaimTemplates:
+        - metadata:
+            name: data-volume
+          spec:
+            accessModes: ["ReadWriteOnce"]
+            storageClassName: longhorn
+            resources:
+              requests:
+                storage: 100Gi
+      template:
+        spec:
+          # SURVIE : priorité haute (cf. ../../priorityclasses). En cas de node
+          # saturé, le scheduler évince des pods moins prioritaires (monitoring,
+          # tailscale…) pour caser mongod ; à pression mémoire, le kubelet le tue
+          # en dernier. Sous longhorn-critical (le stockage doit survivre à la DB).
+          priorityClassName: mongodb-critical
+          # Mono-node aujourd'hui : pas d'anti-affinité stricte → les 3 pods
+          # peuvent cohabiter. À 3 nodes, ajouter un podAntiAffinity "hard" ici
+          # pour 1 membre par node (cf. README), et passer les volumes Longhorn
+          # en replicaCount 3.
+          containers:
+            # Conteneur géré par l'opérateur — on borne ses ressources.
+            # FORME PROD pour une DB : mémoire request==limit (la RAM est
+            # INCOMPRESSIBLE → req==limit la réserve ET évite l'OOMKill/eviction),
+            # CPU élastique (request plancher, PAS de limit → mongod peut burster
+            # pendant les index builds/compactions ; le CPU est compressible, on
+            # throttle, on ne tue pas). NB : le pod reste QoS "Burstable" car
+            # l'opérateur injecte mongodb-agent + init-containers à req!=limit
+            # qu'on ne cherche PAS à overrider (fragile). Le Guaranteed pod-level
+            # n'est pas l'objectif : mémoire verrouillée + priorité suffisent.
+            - name: mongod
+              resources:
+                requests:
+                  cpu: "1"
+                  # 4Gi = valeur prod (aussi celle des 3 membres). WiredTiger cache
+                  # ≈ 50 % de (RAM − 1Go) ≈ 1,5Go. Mesuré 2026-10-29 : working set
+                  # ≤ 1,1Gi au pic 30 j, cache WT rempli ≤ 0,87Go pour ~36Go de data
+                  # et ~8,4Go d'index (10Gi réservés = ~9Gi jamais utilisés).
+                  # Si `mongodb_ss_wt_cache_bytes_currently_in_the_cache` colle au
+                  # max (~1,5Go) sous charge réelle → remonter à 6Gi.
+                  memory: 4Gi
+                limits:
+                  # mémoire == request (verrou anti-OOM) ; pas de limit CPU (burst).
+                  memory: 4Gi
+            # --- Exporter Prometheus (Percona) en sidecar ---
+            # IMPORTANT (1) : connexion DIRECTE au mongod LOCAL (directConnection=true),
+            # surtout PAS la chaîne replicaSet (qui routerait les 3 sidecars vers
+            # le primary → métriques dupliquées, pas de vue par-secondaire).
+            # IMPORTANT (2) : on s'authentifie avec le Secret QU'ON CRÉE NOUS-MÊMES
+            # (mongodb-monitoring-password), PAS un secret généré par l'opérateur.
+            # Sinon dépendance circulaire : l'opérateur ne crée le secret de
+            # connexion qu'une fois le replica set sain, mais un sidecar bloqué
+            # empêche le pod d'être Ready → le RS ne se forme jamais (deadlock).
+            # Ici le secret existe avant la DB : l'exporter démarre tout de suite
+            # et retente juste l'auth tant que l'user n'est pas encore provisionné.
+            - name: mongodb-exporter
+              image: percona/mongodb_exporter:0.43
+              # Collecteurs CIBLÉS (jamais --collect-all, qui en active trop d'un coup
+              # → l'OOMKill en boucle, exit 137, historique). diagnosticdata
+              # (= getDiagnosticData) fournit le gros des métriques serveur, que
+              # --compatible-mode remappe en mongodb_mongod_* (dashboards type 2583/14997).
+              #
+              # collstats + indexstats : métriques PAR COLLECTION / PAR INDEX. Elles
+              # énumèrent toutes les collections/index à CHAQUE scrape → coûteux en
+              # mémoire (c'était LA cause de l'OOM via --collect-all). Réactivées ici
+              # volontairement (besoin de métriques par collection), AVEC une limite
+              # mémoire relevée (cf. plus bas). Si la conso dérape sur une grosse base,
+              # restreindre le périmètre : --collstats-colls=db.coll,... (idem indexstats).
+              args:
+                - "--collector.diagnosticdata"
+                - "--collector.replicasetstatus"
+                - "--collector.dbstats"
+                - "--collector.topmetrics"
+                - "--collector.collstats" # métriques par collection (mongodb_collstats_*)
+                - "--collector.indexstats" # métriques d'usage par index (mongodb_indexstats_*)
+                # SANS ceci, collstats/indexstats ne scrapent RIEN (il faut leur dire
+                # quelles collections). --discovering-mode = auto-découverte de toutes
+                # les collections. Alternative ciblée : --mongodb.collstats-colls=db.coll
+                # (et --mongodb.indexstats-colls=...) si une base a trop de collections.
+                - "--discovering-mode"
+                - "--compatible-mode" # réexpose les métriques mongodb_mongod_* (dashboard 2583)
+                - "--web.listen-address=:9216"
+              env:
+                - name: MONGODB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: mongodb-monitoring-password
+                      key: password
+                # Connexion EN CLAIR au mongod local (TLS en mode optional côté
+                # serveur → le plaintext localhost est accepté). Pas de cert à monter.
+                # User littéral "monitoring" (cf. spec.users). authSource=admin.
+                # /!\ NE PAS interpoler de FQDN ($(POD_NAME)…) : l'opérateur réordonne
+                # les env par ordre alphabétique, MONGODB_URI passerait avant et la
+                # substitution échouerait. "localhost" est statique → sûr.
+                # $(MONGODB_PASSWORD) trie avant MONGODB_URI, donc bien substitué.
+                - name: MONGODB_URI
+                  value: "mongodb://monitoring:$(MONGODB_PASSWORD)@localhost:27017/?authSource=admin&directConnection=true"
+              ports:
+                - containerPort: 9216
+                  name: metrics
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 192Mi
+                limits:
+                  # collstats + indexstats réactivés → l'énumération des collections/
+                  # index à chaque scrape fait monter la mémoire. 256Mi ne suffit plus
+                  # (risque d'OOMKill) → relevé à 512Mi. Surveiller la conso réelle
+                  # (container_memory_working_set_bytes) ; si ça approche la limite,
+                  # scoper via --collstats-colls / --indexstats-colls plutôt que monter.
+                  memory: 512Mi
+            # --- Profiler exporter (slow queries depuis system.profile) ---
+            # system.profile NE se réplique PAS → un exporter par membre, pointé
+            # sur le nœud LOCAL (directConnection=true, plaintext, user monitoring
+            # avec readAnyDatabase). Profiling activé via operationProfiling (ci-dessus).
+            # Mêmes contraintes d'interpolation que le metrics exporter (localhost statique).
+            - name: mongodb-profiler-exporter
+              image: andriik/mongodb-profiler-exporter:latest # tag à figer (cf. README)
+              env:
+                - name: MONGODB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: mongodb-monitoring-password
+                      key: password
+              # Flags documentés du projet (plus sûrs que des noms d'env devinés).
+              # $(MONGODB_PASSWORD) dans args : substitué depuis l'env ci-dessus
+              # (ordre sans importance pour args, contrairement à env→env).
+              args:
+                - "--mongodb-uri=mongodb://monitoring:$(MONGODB_PASSWORD)@localhost:27017/?authSource=admin&directConnection=true"
+                - "--listen-port=9179"
+              ports:
+                - containerPort: 9179
+                  name: profiler
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  memory: 128Mi
+---
+# Service headless ciblant le port metrics des sidecars exporter.
+# L'opérateur pose le label "app: mongodb-svc" sur les pods (à vérifier via
+# `kubectl -n mongodb get pods --show-labels` si le ServiceMonitor reste vide).
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongodb-metrics
+  namespace: mongodb
+  labels:
+    app: mongodb-metrics
+spec:
+  clusterIP: None
+  selector:
+    app: mongodb-svc
+  ports:
+    - name: metrics
+      port: 9216
+      targetPort: metrics
+    - name: profiler
+      port: 9179
+      targetPort: profiler
+---
+# Découvert automatiquement par Prometheus
+# (serviceMonitorSelectorNilUsesHelmValues: false dans les values kps).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: mongodb
+  namespace: mongodb
+  labels:
+    app: mongodb-metrics
+spec:
+  selector:
+    matchLabels:
+      app: mongodb-metrics
+  namespaceSelector:
+    matchNames:
+      - mongodb
+  endpoints:
+    - port: metrics
+      interval: 30s
+      # collstats avec --discovering-mode = métriques PAR COLLECTION, mais le dump
+      # $collStats contient des sous-familles ÉNORMES et inutiles aux dashboards :
+      #   - storageStats.wiredTiger.*  (~38k séries) : internes WiredTiger par collection
+      #   - storageStats.indexDetails.* (~79k séries) : internes WiredTiger par index
+      # → 97 % de la cardinalité collstats pour 0 dashboard. On les DROP au scrape
+      # (Prometheus ne les stocke jamais). On garde count/size/storageSize/avgObjSize/
+      # nindexes/totalIndexSize/indexSizes/latencyStats + indexstats → ~3k séries utiles.
+      metricRelabelings:
+        - sourceLabels: [__name__]
+          regex: "mongodb_collstats_storageStats_(wiredTiger|indexDetails)_.*"
+          action: drop
+    - port: profiler
+      interval: 30s
+---
+# PodDisruptionBudget — protège la MAJORITÉ du replica set contre les disruptions
+# VOLONTAIRES (node drain, upgrade Talos, eviction par l'autoscaler). maxUnavailable:1
+# sur 3 membres = jamais plus d'un membre coupé à la fois → le quorum (2/3) tient,
+# le primary reste élu, zéro coupure d'écriture pendant une maintenance.
+# Selector = label que l'opérateur pose sur les pods (app: mongodb-svc).
+#
+# /!\ MONO-NODE : tant qu'il n'y a qu'un seul node, drainer ce node se bloquera
+# au 2ᵉ pod évincé (impossible de garder 2 dispo en déplaçant tout). Pour un
+# upgrade Talos en mono-node, supprimer temporairement ce PDB
+# (`kubectl delete pdb mongodb-pdb -n mongodb`) puis le ré-appliquer après. À
+# 3 nodes (1 membre/node), le PDB devient transparent et fait pleinement son job.
+# NB : un PDB ne protège QUE des disruptions volontaires, pas d'un crash matériel.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mongodb-pdb
+  namespace: mongodb
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: mongodb-svc

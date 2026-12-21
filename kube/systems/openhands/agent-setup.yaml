@@ -1,0 +1,253 @@
+# Agents « dev-outils » et « observabilite » d'OpenHands + serveurs MCP Homelab, déclarés ici au lieu d'être saisis dans l'UI.
+#
+# Même mécanique que llm-profiles.yaml : un Job pousse la config par l'API de l'agent-server.
+#   - MCP   : POST /api/settings/mcp/<nom>   CRÉE seulement. Un serveur déjà présent (409) est GARDÉ tel quel :
+#             ses jetons OAuth vivent dans son `auth.state` (chiffré, sur le PVC), le réécrire les effacerait.
+#             Changer l'URL d'un serveur existant = le supprimer dans l'UI, puis relancer le Job.
+#   - Agent : POST /api/agent-profiles/<nom> écrase le profil du même nom (idempotent, aucun secret dedans).
+#
+#   kubectl apply -f kube/systems/openhands/agent-setup.yaml
+#   kubectl -n openhands logs -f job/openhands-agent-setup
+#
+# Connexion des MCP : passer par Pomerium (../../mcp-auth), comme les connecteurs Claude, et non par les
+# Services internes. On garde ainsi les `deny` d'outils, le journal par email, et aucun port MCP sans auth
+# n'est ouvert au pod (qui exécute le code de l'agent sans sandbox). OpenHands s'identifie par CIMD :
+# client_id = URL du document servi par Pomerium (route `openhands-mcp-client` de pomerium-config.yaml),
+# redirection vers $OH_WEB_URL/api/mcp/oauth/redirect (values.yaml). L'autorisation Google se fait une fois
+# par serveur dans l'UI (README § MCP). Exception : Grafana, en lecture seule, reste joint en direct.
+#
+# Prérequis : Secret openhands-keys, CNP à jour (networkpolicy.yaml autorise ce Job vers :8000), OH_WEB_URL
+# posé (helm upgrade), route CIMD déployée dans Pomerium.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openhands-agent-setup
+  namespace: openhands
+data:
+  # ---- Serveurs MCP (fichier mcp-<nom>.json → serveur <nom>, mêmes noms que les connecteurs Claude) ----
+  # Lecture seule, en direct (le client ne passe pas par Pomerium) : CNP mcp-monitoring ouverte à openhands.
+  mcp-Grafana.json: |
+    {
+      "url": "http://mcp-grafana.mcp-monitoring.svc.cluster.local:8000/mcp",
+      "transport": "http",
+      "description": "Grafana du cluster en lecture : PromQL, LogQL (Loki), alertes, dashboards.",
+      "timeout": 120,
+      "enabled": true
+    }
+  # Navigateur Chromium headless sur les UIs du cluster (tailnet). Pomerium coupe browser_run_code_unsafe
+  # et browser_file_upload.
+  mcp-Navigateur.json: |
+    {
+      "url": "https://mcp-browser.mathis-garcia.fr/mcp",
+      "transport": "http",
+      "description": "Navigateur Playwright sur les UIs internes du cluster (home, Grafana, Longhorn, devbox 3000-3009/5173-5179...).",
+      "timeout": 120,
+      "enabled": true,
+      "auth": {"strategy": "oauth2", "authentication": {"type": "oauth", "client_auth_method": "none",
+               "client_metadata_url": "https://auth.mathis-garcia.fr/oauth/clients/openhands.json"}}
+    }
+  mcp-Fuel_Data.json: |
+    {
+      "url": "https://mcp-fuel.mathis-garcia.fr/mcp",
+      "transport": "http",
+      "description": "Fuel Watch : prix des carburants des stations françaises (lecture seule).",
+      "timeout": 60,
+      "enabled": true,
+      "auth": {"strategy": "oauth2", "authentication": {"type": "oauth", "client_auth_method": "none",
+               "client_metadata_url": "https://auth.mathis-garcia.fr/oauth/clients/openhands.json"}}
+    }
+  mcp-Legidata.json: |
+    {
+      "url": "https://mcp-legidata.mathis-garcia.fr/mcp",
+      "transport": "http",
+      "description": "Legidata : dossiers législatifs et amendements (lecture seule).",
+      "timeout": 60,
+      "enabled": true,
+      "auth": {"strategy": "oauth2", "authentication": {"type": "oauth", "client_auth_method": "none",
+               "client_metadata_url": "https://auth.mathis-garcia.fr/oauth/clients/openhands.json"}}
+    }
+  mcp-Legidata_Postgres.json: |
+    {
+      "url": "https://mcp-legidata-sql.mathis-garcia.fr/mcp",
+      "transport": "http",
+      "description": "SQL en lecture seule sur la base Legidata (rôle sans écriture, statement_timeout 60 s).",
+      "timeout": 90,
+      "enabled": true,
+      "auth": {"strategy": "oauth2", "authentication": {"type": "oauth", "client_auth_method": "none",
+               "client_metadata_url": "https://auth.mathis-garcia.fr/oauth/clients/openhands.json"}}
+    }
+  # ÉCRITURE : enregistrés mais DÉSACTIVÉS (interrupteur de la carte, Customize → MCP Servers). À n'allumer que
+  # le temps d'une tâche qui en a besoin : tout code exécuté dans le pod hérite de ces droits.
+  mcp-Kubernetes.json: |
+    {
+      "url": "https://mcp-kube.mathis-garcia.fr/mcp",
+      "transport": "http",
+      "description": "ÉCRITURE cluster-admin (pods_exec compris). Règle n°1 du repo talos : aucune mutation hors code.",
+      "timeout": 120,
+      "enabled": false,
+      "auth": {"strategy": "oauth2", "authentication": {"type": "oauth", "client_auth_method": "none",
+               "client_metadata_url": "https://auth.mathis-garcia.fr/oauth/clients/openhands.json"}}
+    }
+  mcp-OVH_DNS.json: |
+    {
+      "url": "https://mcp-dns.mathis-garcia.fr/mcp",
+      "transport": "http",
+      "description": "ÉCRITURE : zone DNS mathis-garcia.fr entière (apex, demo, auth, mcp-* compris).",
+      "timeout": 120,
+      "enabled": false,
+      "auth": {"strategy": "oauth2", "authentication": {"type": "oauth", "client_auth_method": "none",
+               "client_metadata_url": "https://auth.mathis-garcia.fr/oauth/clients/openhands.json"}}
+    }
+  mcp-n8n.json: |
+    {
+      "url": "https://mcp-n8n.mathis-garcia.fr/mcp",
+      "transport": "http",
+      "description": "ÉCRITURE : n8n (compte owner) - créer, publier, exécuter des workflows. Destructifs coupés par Pomerium.",
+      "timeout": 300,
+      "enabled": false,
+      "auth": {"strategy": "oauth2", "authentication": {"type": "oauth", "client_auth_method": "none",
+               "client_metadata_url": "https://auth.mathis-garcia.fr/oauth/clients/openhands.json"}}
+    }
+
+  # ---- Profil d'agent (fichier agent-<nom>.json → profil <nom>) ----
+  # - llm : qwen4-pc (llm-profiles.yaml). Pas de routeur multi-LLM : un seul modèle, moins de confusion.
+  # - outils : liste EXPLICITE terminal + éditeur + task tracker. `null` (jeu par défaut) ajoute les 14 outils
+  #   navigateur (~9 Ko de prompt). tool_concurrency_limit 1 : un modèle local enchaîne mieux en séquentiel.
+  # - MCP : liste FERMÉE. Chaque outil MCP coûte du contexte et dilue le choix d'outil d'un modèle 3B actifs :
+  #   on n'expose que ce qui sert au dev. Les MCP en écriture n'y sont pas (cf. plus haut). Grafana (26 outils,
+  #   ~60 Ko, 60 % du prompt mesuré le 2026-12-18) et Navigateur sont sortis vers l'agent `observabilite` :
+  #   le 1er message de dev-outils passait ~70 s en prefill (qwen4 aux 2/3 sur CPU, cf. README § Traces).
+  # - skills : sous-ensemble du catalogue public orienté dev (seuls nom + description vont dans le prompt).
+  # - secrets : GITHUB_TOKEN seulement (PAT fine-grained, owner mathis-lab, saisi dans l'UI, Settings → Secrets).
+  # - id fixe : les conversations enregistrent cet UUID, il ne doit pas changer d'un apply à l'autre.
+  agent-dev-outils.json: |
+    {
+      "schema_version": 4,
+      "agent_kind": "openhands",
+      "id": "bd3eaa4c-924b-4050-a10d-476ba1fb40f6",
+      "name": "dev-outils",
+      "llm_profile_ref": "qwen4-pc",
+      "agent": "CodeActAgent",
+      "tools": [{"name": "terminal"}, {"name": "file_editor"}, {"name": "task_tracker"}],
+      "tool_concurrency_limit": 1,
+      "mcp_server_refs": ["Fuel_Data", "Legidata", "Legidata_Postgres"],
+      "secret_refs": ["GITHUB_TOKEN"],
+      "public_skills": ["agent-memory", "github", "github-actions", "github-pr-review", "iterate", "code-review",
+                        "qa-changes", "security", "code-simplifier", "npm", "uv", "add-skill", "skill-creator"],
+      "disabled_skills": [],
+      "persona": null,
+      "system_message_suffix": "Contexte : homelab (cluster Talos Kubernetes mono-node, repos GitHub mathis-lab). Tu es l'agent de développement : tu codes, testes et ouvres des PR, et tu utilises tes outils plutôt que de supposer.\n\nMéthode :\n1. Avant de coder, lis AGENTS.md / CLAUDE.md et le README du dossier touché ; suis leurs conventions.\n2. Découpe la tâche avec le task tracker, puis avance par petites étapes vérifiées (lancer les tests, le lint ou le script après chaque changement).\n3. Pour une donnée réelle (métrique, log, page web, base Legidata, prix carburant), appelle l'outil MCP correspondant au lieu de deviner. Un appel MCP qui échoue en 401 = connexion OAuth à refaire dans l'UI : dis-le et arrête-toi.\n4. Travaille sur une branche, jamais sur main ; termine par une PR qui décrit quoi, pourquoi, et comment vérifier.\n5. Jamais de secret en clair dans le code, les logs ou la PR.\n6. Cluster : rien n'est appliqué au cluster hors du code versionné. Tu proposes les manifests et les commandes dans la PR, tu ne les lances pas.\n\nRéponds en français.",
+      "condenser": {
+        "condenser_kind": "llm_summarizing",
+        "enabled": true,
+        "max_size": 240,
+        "keep_first": 2
+      }
+    }
+  # Agent « observabilite » : diagnostic du cluster (métriques, logs, alertes, UIs). Grafana + Navigateur et le
+  # jeu d'outils par défaut (navigateur compris). Prompt lourd (~25K tokens) : 1er message lent, à réserver aux
+  # questions d'exploitation. Aucun secret (pas de GitHub), lecture seule.
+  agent-observabilite.json: |
+    {
+      "schema_version": 4,
+      "agent_kind": "openhands",
+      "id": "585b3acf-ce78-48b6-9ae1-657a6b9f3bcb",
+      "name": "observabilite",
+      "llm_profile_ref": "qwen4-pc",
+      "agent": "CodeActAgent",
+      "tools": null,
+      "tool_concurrency_limit": 1,
+      "mcp_server_refs": ["Grafana", "Navigateur"],
+      "secret_refs": [],
+      "public_skills": [],
+      "disabled_skills": [],
+      "persona": null,
+      "system_message_suffix": "Contexte : homelab (cluster Talos Kubernetes mono-node). Tu es l'agent d'observabilité : tu réponds aux questions sur l'état du cluster avec Grafana (PromQL, LogQL, alertes, dashboards) et le navigateur (UIs internes), en lecture seule.\n\nMéthode : interroge les outils au lieu de supposer, cite la requête PromQL/LogQL utilisée et la fenêtre de temps. Tu ne modifies rien (ni cluster, ni dashboards, ni alertes). Un appel MCP qui échoue en 401 = connexion OAuth à refaire dans l'UI : dis-le et arrête-toi.\n\nRéponds en français.",
+      "condenser": {
+        "condenser_kind": "llm_summarizing",
+        "enabled": true,
+        "max_size": 240,
+        "keep_first": 2
+      }
+    }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: openhands-agent-setup
+  namespace: openhands
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: openhands-agent-setup
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: seed
+          image: curlimages/curl:8.22.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: SESSION_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: openhands-keys
+                  key: sessionApiKey
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              U=http://openhands.openhands.svc.cluster.local:8000
+              until curl -sf -o /dev/null "$U/alive"; do echo "attente d'OpenHands…"; sleep 5; done
+              for f in /setup/mcp-*.json; do
+                n=$(basename "$f" .json); n=${n#mcp-}
+                c=$(curl -sS -o /tmp/out -w '%{http_code}' -X POST "$U/api/settings/mcp/$n" \
+                  -H "X-Session-API-Key: $SESSION_API_KEY" \
+                  -H 'Content-Type: application/json' --data @"$f")
+                case "$c" in
+                  2??) echo "MCP $n : créé" ;;
+                  409) echo "MCP $n : déjà présent, conservé (jetons OAuth intacts)" ;;
+                  *)   echo "MCP $n : HTTP $c"; cat /tmp/out; echo; exit 1 ;;
+                esac
+              done
+              for f in /setup/agent-*.json; do
+                n=$(basename "$f" .json); n=${n#agent-}
+                echo "agent $n"
+                curl -sS --fail-with-body -X POST "$U/api/agent-profiles/$n" \
+                  -H "X-Session-API-Key: $SESSION_API_KEY" \
+                  -H 'Content-Type: application/json' --data @"$f"
+                echo
+                # Diagnostic : outils inutilisables, MCP / LLM / skills non résolus.
+                curl -sS --fail-with-body -X POST "$U/api/agent-profiles/$n/materialize" \
+                  -H "X-Session-API-Key: $SESSION_API_KEY" \
+                  -H 'Content-Type: application/json' --data '{}' \
+                  | sed -n 's/.*\("valid": *[a-z]*, *"errors": *\[[^]]*\]\).*/\1/p'
+              done
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: setup
+              mountPath: /setup
+              readOnly: true
+      volumes:
+        - name: setup
+          configMap:
+            name: openhands-agent-setup

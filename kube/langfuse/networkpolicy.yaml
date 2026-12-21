@@ -1,0 +1,125 @@
+# Isolation réseau de Langfuse — CiliumNetworkPolicy (default-deny + allowlist).
+#
+# Les traces contiennent les questions des visiteurs et les réponses des agents : rien ne
+# sort du namespace (pas d'internet, télémétrie coupée dans values.yaml), et seuls entrent
+# l'UI via le tailnet (admins) et les agents qui envoient leurs traces.
+#
+#   kubectl apply -f kube/langfuse/networkpolicy.yaml
+#
+# Diagnostic d'un flux bloqué :
+#   kubectl -n kube-system exec ds/cilium -- hubble observe --namespace langfuse --verdict DROPPED --last 50
+#
+# 1) Tout le namespace : trafic interne (web/worker → Postgres, ClickHouse, Valkey,
+#    SeaweedFS ; ClickHouse ↔ Keeper ; hook de création du bucket), DNS, sondes du kubelet.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: langfuse-base
+  namespace: langfuse
+spec:
+  endpointSelector: {}
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: langfuse
+    - fromEntities:
+        - host
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: langfuse
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+---
+# 2) L'UI et l'API d'ingestion (web, :3000) : le proxy de l'Ingress Tailscale de CE ns
+#    (humains, ACL tag:k8s → admins) et les agents qui envoient leurs traces (OTLP sur
+#    /api/public/otel). Un nouvel agent = une entrée ici + la sortie dans sa propre CNP.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: langfuse-web
+  namespace: langfuse
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: langfuse
+      app.kubernetes.io/component: web
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: tailscale
+            k8s:tailscale.com/managed: "true"
+            k8s:tailscale.com/parent-resource-ns: langfuse
+      toPorts:
+        - ports:
+            - port: "3000"
+              protocol: TCP
+    # Agent de la home du portfolio (repo mathis-lab/fuel-watch, systems/agent).
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: portfolio
+            app.kubernetes.io/name: agent
+      toPorts:
+        - ports:
+            - port: "3000"
+              protocol: TCP
+    # OpenHands (../systems/openhands, values.yaml : OTEL_EXPORTER_OTLP_TRACES_*).
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: openhands
+            app.kubernetes.io/instance: openhands
+      toPorts:
+        - ports:
+            - port: "3000"
+              protocol: TCP
+---
+# 3) ClickHouse et Keeper : l'opérateur (ns clickhouse-operator) les pilote sur leurs
+#    ports de gestion.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: langfuse-clickhouse
+  namespace: langfuse
+spec:
+  endpointSelector:
+    matchExpressions:
+      - key: clickhouse.com/role
+        operator: In
+        values: [clickhouse-server, clickhouse-keeper]
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: clickhouse-operator
+---
+# 4) Postgres CNPG : l'opérateur (ns cnpg-system) joint l'instance (5432, status 8000) ;
+#    l'instance manager parle au kube-apiserver.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: langfuse-pg
+  namespace: langfuse
+spec:
+  endpointSelector:
+    matchLabels:
+      cnpg.io/cluster: langfuse-pg
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: cnpg-system
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
+            - port: "8000"
+              protocol: TCP
+  egress:
+    - toEntities:
+        - kube-apiserver

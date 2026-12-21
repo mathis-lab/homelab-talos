@@ -1,0 +1,137 @@
+# Ollama du PC (GPU Windows/WSL, repo `ollama-lab`) joignable depuis le cluster.
+#
+# Service ExternalName + annotation tailscale.com/tailnet-fqdn : l'operator crée
+# un proxy EGRESS qui relaie `ollama-pc.ollama.svc:443` vers le nœud tailnet.
+# Le proxy est tagué tag:k8s-systems ; l'ACL (acl-policy.jsonc) autorise
+# tag:k8s-systems → tag:ollama-pc en tcp:443.
+#
+# Usage depuis un pod : la passerelle HTTP `ollama-pc-http.ollama:11434` (en bas de ce
+# fichier), qui gère le TLS. Ce Service-ci présente le cert du nom ts.net, pas celui
+# de ollama-pc.ollama.svc (cf. README).
+#
+# ⚠️ `tailscale.com/tags` n'est lu qu'à la création du proxy (cf. expose-tcp.yaml).
+apiVersion: v1
+kind: Service
+metadata:
+  name: ollama-pc
+  namespace: ollama
+  annotations:
+    tailscale.com/tailnet-fqdn: ollama-pc.tailnet-xxxx.ts.net
+    tailscale.com/tags: "tag:k8s-systems"
+spec:
+  type: ExternalName
+  externalName: placeholder   # réécrit par l'operator
+  ports:
+    - name: https
+      port: 443
+      targetPort: 443
+---
+# Passerelle HTTP in-cluster vers l'Ollama du PC : `http://ollama-pc-http.ollama:11434`.
+#
+# POURQUOI : le Service egress ci-dessus présente le cert de ollama-pc.<tailnet>.ts.net,
+# alors que les pods l'appellent par ollama-pc.ollama.svc → un client qui vérifie le TLS
+# refuse (nom ≠ SAN). Plutôt que de couper la vérif dans chaque client (OpenHands…),
+# nginx fait le TLS AVEC le bon nom (SNI + vérif du cert) et ré-expose en HTTP clair,
+# comme l'Ollama du cluster (`ollama.ollama:11434`). Le chiffrement tailnet (WireGuard)
+# et le TLS restent de bout en bout jusqu'au PC.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ollama-pc-http
+  namespace: ollama
+data:
+  default.conf: |
+    # kube-dns : résolution dynamique (l'IP du proxy egress change s'il est recréé).
+    resolver 10.96.0.10 valid=10s ipv6=off;
+
+    server {
+      listen 11434;
+
+      location = /healthz {
+        add_header Content-Type text/plain;
+        return 200 'ok';
+      }
+
+      location / {
+        set $upstream "ollama-pc.ollama.svc.cluster.local:443";
+        proxy_pass https://$upstream;
+
+        proxy_ssl_server_name on;
+        proxy_ssl_name ollama-pc.tailnet-xxxx.ts.net;
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+        # Défaut nginx = 1 → « unable to get local issuer certificate » sur la chaîne
+        # Let's Encrypt (feuille → intermédiaire → racine ISRG = profondeur 2).
+        proxy_ssl_verify_depth 3;
+        proxy_set_header Host ollama-pc.tailnet-xxxx.ts.net;
+
+        proxy_http_version 1.1;
+        # Réponses en streaming (tokens) : pas de buffering, timeouts longs
+        # (chargement du modèle + génération longue côté agent).
+        proxy_buffering off;
+        proxy_read_timeout 900s;
+        proxy_send_timeout 900s;
+        client_max_body_size 50m;
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama-pc-http
+  namespace: ollama
+  labels:
+    app: ollama-pc-http
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ollama-pc-http
+  template:
+    metadata:
+      labels:
+        app: ollama-pc-http
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          ports:
+            - name: http
+              containerPort: 11434
+          volumeMounts:
+            - name: conf
+              mountPath: /etc/nginx/conf.d/default.conf
+              subPath: default.conf
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 96Mi
+      volumes:
+        - name: conf
+          configMap:
+            name: ollama-pc-http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ollama-pc-http
+  namespace: ollama
+  labels:
+    app: ollama-pc-http
+spec:
+  selector:
+    app: ollama-pc-http
+  ports:
+    - name: http
+      port: 11434
+      targetPort: http

@@ -1,0 +1,13 @@
+# Opérateur ClickHouse — values Helm (chart officiel oci://ghcr.io/clickhouse/clickhouse-operator-helm).
+# Cf. README.md. Premier (et seul) usage : le ClickHouse de Langfuse (../langfuse).
+controller:
+  # Pas de NetworkPolicy Kubernetes gérée par l'opérateur : l'isolation du cluster passe
+  # par les CiliumNetworkPolicy de chaque app (../langfuse/networkpolicy.yaml), une seule
+  # source de vérité. (Défaut du chart : true, mais inactif tant que le CR ne l'active pas.)
+  networkPolicyManagement:
+    enabled: false
+manager:
+  priorityClassName: cluster-infra
+# Webhooks servis en TLS par cert-manager (../cert-manager), métriques en HTTPS : défauts
+# du chart. Pas de ServiceMonitor (prometheus.enabled) : rien à surveiller pour l'instant
+# en dehors de ClickHouse lui-même.

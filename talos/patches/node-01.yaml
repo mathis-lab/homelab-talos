@@ -1,0 +1,14 @@
+machine:
+  install:
+    diskSelector:
+      serial: "2129E5B83758"
+  disks:
+    - device: /dev/disk/by-id/nvme-Sabrent_Rocket_4.0_1TB_0546070903F388196096
+      partitions:
+        - mountpoint: /var/mnt/longhorn
+cluster:
+  apiServer:
+    certSANs:
+      - 192.168.1.26
+      - localhost
+      - 127.0.0.1

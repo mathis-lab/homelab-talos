@@ -1,0 +1,17 @@
+# RBAC Kubernetes pour le groupe impersonné par les grants Tailscale (mode auth).
+# À appliquer après configuration des grants dans acl-policy.jsonc.
+#
+# Les users du tailnet group "homelab-users" avec grant impersonate tailnet-readers
+# auront le ClusterRole view (lecture cluster-wide).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: tailnet-readers-view
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  - kind: Group
+    name: tailnet-readers
+    apiGroup: rbac.authorization.k8s.io

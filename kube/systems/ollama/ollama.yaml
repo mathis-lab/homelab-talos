@@ -1,0 +1,117 @@
+# Ollama — inférence LLM locale sur GPU (GeForce GTX 1660 Super, 6 Go VRAM).
+# API compatible OpenAI sur :11434. Modèles GGUF quantifiés (voir README).
+#
+# Prérequis : extensions NVIDIA Talos + gpu.yaml + device plugin (README).
+# Exposition : Tailscale Ingress (../../tailscale/ingress-dashboards.yaml).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ollama
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ollama-models
+  namespace: ollama
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: longhorn
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama
+  namespace: ollama
+  labels:
+    app: ollama
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ollama
+  template:
+    metadata:
+      labels:
+        app: ollama
+    spec:
+      priorityClassName: systems-important   # survie > monitoring/tailscale (cf. ../../priorityclasses)
+      runtimeClassName: nvidia
+      # Reste sur le node GPU quand le cluster passera à 3 nodes.
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+      containers:
+        - name: ollama
+          image: ollama/ollama:latest
+          ports:
+            - containerPort: 11434
+              name: http
+          env:
+            - name: OLLAMA_HOST
+              value: "0.0.0.0:11434"
+            # 6 Go VRAM : un seul modèle chargé, pas de concurrence.
+            - name: OLLAMA_MAX_LOADED_MODELS
+              value: "1"
+            - name: OLLAMA_NUM_PARALLEL
+              value: "1"
+            - name: OLLAMA_KEEP_ALIVE
+              value: "24h"
+            # Contexte par défaut d'Ollama = 4096 sous 24 Go de VRAM : trop court pour
+            # OpenHands (≥ 22k). 32k tient sur 6 Go avec qwen3.5:4b + KV cache q8_0.
+            - name: OLLAMA_CONTEXT_LENGTH
+              value: "32768"
+            # Réduit la pression VRAM (KV cache quantifié + flash attention).
+            - name: OLLAMA_KV_CACHE_TYPE
+              value: "q8_0"
+            - name: OLLAMA_FLASH_ATTENTION
+              value: "1"
+          resources:
+            # Le modèle vit en VRAM (GPU) : la RAM ne sert qu'au runtime + pic de
+            # chargement (mmap des poids) → request basse (~160Mi mesurés au repos),
+            # la limit absorbe le chargement.
+            requests:
+              cpu: 500m
+              memory: 512Mi # pic RAM mesuré ~410Mi sur 30 j (2026-10-29)
+            limits:
+              cpu: "4"
+              memory: 8Gi
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: models
+              mountPath: /root/.ollama
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 30
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: ollama-models
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ollama
+  namespace: ollama
+  labels:
+    app: ollama
+spec:
+  selector:
+    app: ollama
+  ports:
+    - name: http
+      port: 11434
+      targetPort: http

@@ -1,0 +1,112 @@
+# mcp-dns : serveur MCP maison (./app, image ghcr) qui gère les zones DNS du compte OVH (défaut
+# mathis-garcia.fr), joint uniquement par le Pomerium partagé (../mcp-auth), qui porte l'OAuth du connecteur Claude.
+#
+# Tous droits sur les zones (choix de Mathis, 2026-10-26 ; toutes les zones du compte depuis le 2026-12-20) :
+# tous types, tous sous-domaines, apex compris. Seule borne : la clé API OVH, limitée à GET /domain/zone +
+# /domain/zone/* (Secret mcp-dns-ovh, README).
+#
+# Pas de bearer entre Pomerium et le serveur (Pomerium retire Authorization sur une route MCP) : seul le pod
+# Pomerium peut joindre le port MCP (CNP mcp-dns), et les sondes passent par exec (pas d'entrée `host`).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mcp-dns
+  namespace: mcp-dns
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-dns
+  namespace: mcp-dns
+  labels:
+    app.kubernetes.io/name: mcp-dns
+    app.kubernetes.io/instance: mcp-dns
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mcp-dns
+      app.kubernetes.io/instance: mcp-dns
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mcp-dns
+        app.kubernetes.io/instance: mcp-dns
+    spec:
+      serviceAccountName: mcp-dns
+      # Pas de priorityClassName : outil de confort (le DNS lui-même est servi par OVH, pas par ce pod).
+      imagePullSecrets:
+        - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mcp-dns
+          # Tag figé sha-<commit> injecté par kube/mcp/deploy.sh (jamais latest) : ne pas appliquer ce fichier seul.
+          image: ghcr.io/mathis-lab/talos-mcp-dns:set-by-deploy-sh
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: LISTEN
+              value: ":8000"
+            # Zone par défaut, puis "*" = toutes les zones DNS du compte OVH (README § Zones).
+            - name: DNS_ZONES
+              value: mathis-garcia.fr,*
+            - name: OVH_ENDPOINT
+              value: ovh-eu
+            - name: OVH_APPLICATION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: mcp-dns-ovh
+                  key: application-key
+            - name: OVH_APPLICATION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: mcp-dns-ovh
+                  key: application-secret
+            - name: OVH_CONSUMER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: mcp-dns-ovh
+                  key: consumer-key
+          ports:
+            - name: http
+              containerPort: 8000
+          # Connexion TCP locale par le binaire lui-même (distroless : ni shell ni curl).
+          readinessProbe:
+            exec:
+              command: ["/mcp-dns", "healthcheck"]
+            periodSeconds: 30
+          livenessProbe:
+            exec:
+              command: ["/mcp-dns", "healthcheck"]
+            initialDelaySeconds: 10
+            periodSeconds: 60
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-dns
+  namespace: mcp-dns
+spec:
+  selector:
+    app.kubernetes.io/name: mcp-dns
+    app.kubernetes.io/instance: mcp-dns
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http

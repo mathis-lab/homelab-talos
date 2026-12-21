@@ -1,0 +1,278 @@
+# Ingress Tailscale — dashboards homelab en HTTPS privé (.ts.net).
+#
+# Prérequis :
+#   - Operator installé (tailscale-operator-values.yaml)
+#   - MagicDNS + HTTPS activés sur le tailnet
+#   - socketLB.hostNamespaceOnly sur Cilium (seulement si socketLB.enabled=true)
+#
+# Chaque Ingress = https://<tls.host>.<votre-tailnet>.ts.net
+# Cert Let's Encrypt provisionné au premier accès (peut prendre quelques secondes).
+#
+# Les backends sont atteints DIRECTEMENT (pas via le Gateway public).
+# Ollama : namespace `ollama` requis — appliquer kube/systems/ollama/ollama.yaml avant
+# (ou en même temps que) ce fichier.
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: home
+  namespace: homepage
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: homepage
+      port:
+        number: 3000
+  tls:
+    - hosts:
+        - home
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: grafana
+  namespace: monitoring
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: kps-grafana
+      port:
+        number: 80
+  tls:
+    - hosts:
+        - grafana
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: prometheus
+  namespace: monitoring
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: kps-kube-prometheus-stack-prometheus
+      port:
+        number: 9090
+  tls:
+    - hosts:
+        - prometheus
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: alertmanager
+  namespace: monitoring
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: kps-kube-prometheus-stack-alertmanager
+      port:
+        number: 9093
+  tls:
+    - hosts:
+        - alertmanager
+---
+# ntfy : serveur de notifications self-host (destinataire des alertes). UI web +
+# API pub/sub. Backend = kube/monitoring/ntfy-server.yaml (appliquer avant/avec).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ntfy
+  namespace: monitoring
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: ntfy
+      port:
+        number: 80
+  tls:
+    - hosts:
+        - ntfy
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: longhorn
+  namespace: longhorn-system
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: longhorn-frontend
+      port:
+        number: 80
+  tls:
+    - hosts:
+        - longhorn
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: hubble
+  namespace: kube-system
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: hubble-ui
+      port:
+        number: 80
+  tls:
+    - hosts:
+        - hubble
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ollama
+  namespace: ollama
+  annotations:
+    tailscale.com/tags: "tag:k8s-systems"
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: ollama
+      port:
+        number: 11434
+  tls:
+    - hosts:
+        - ollama
+---
+# Mongo Express : UI web d'admin MongoDB. Namespace `mongodb` requis —
+# appliquer kube/systems/mongodb/mongo-express.yaml avant (ou en même temps).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mongo-express
+  namespace: mongodb
+  annotations:
+    tailscale.com/tags: "tag:k8s-systems"
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: mongo-express
+      port:
+        number: 8081
+  tls:
+    - hosts:
+        - mongo-express
+---
+# OpenHands : agent de code autonome (kube/systems/openhands). UI SANS auth qui exécute
+# du code → tag:k8s par défaut (admins only), surtout PAS tag:k8s-systems.
+# Namespace `openhands` requis — appliquer kube/systems/openhands/namespace.yaml avant.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: openhands
+  namespace: openhands
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: openhands
+      port:
+        number: 8000
+  tls:
+    - hosts:
+        - openhands
+---
+# opencode : agent de code open source (kube/systems/opencode). UI qui exécute du code
+# (basic auth en plus) → tag:k8s par défaut (admins only), surtout PAS tag:k8s-systems.
+# Namespace `opencode` requis — appliquer kube/systems/opencode/namespace.yaml avant.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: opencode
+  namespace: opencode
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: opencode
+      port:
+        number: 4096
+  tls:
+    - hosts:
+        - opencode
+---
+# n8n : automatisation de workflows (kube/systems/n8n). Exécute du code (nodes Code,
+# SSH, HTTP) → tag:k8s par défaut (admins only), comme OpenHands.
+# Namespace `n8n` requis — appliquer kube/systems/n8n/namespace.yaml avant.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: n8n
+  namespace: n8n
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: n8n
+      port:
+        number: 5678
+  tls:
+    - hosts:
+        - n8n
+---
+# status : dashboard one-page du cluster (kube/systems/status). Vue d'état du cluster
+# (nodes, pods, events…) → tag:k8s par défaut (admins only), comme Grafana.
+# Namespace `status` requis — appliquer kube/systems/status/status.yaml avant.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: status
+  namespace: status
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: status
+      port:
+        number: 80
+  tls:
+    - hosts:
+        - status
+---
+# langfuse : traces des agents LLM (kube/langfuse). Les traces contiennent les questions des
+# visiteurs et les réponses → tag:k8s par défaut (admins only), comme Grafana.
+# Namespace `langfuse` requis — appliquer kube/langfuse/namespace.yaml avant.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: langfuse
+  namespace: langfuse
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: langfuse-web
+      port:
+        number: 3000
+  tls:
+    - hosts:
+        - langfuse
+---
+# Jellyfin : admin et lecture depuis le tailnet (la télé passe par le listener LAN
+# :8096 du Gateway, cf. kube/jellyfin). Namespace `jellyfin` requis.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: jellyfin
+  namespace: jellyfin
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: jellyfin
+      port:
+        number: 8096
+  tls:
+    - hosts:
+        - jellyfin

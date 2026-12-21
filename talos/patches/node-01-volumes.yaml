@@ -1,0 +1,45 @@
+# Disque système de node-01 partagé 50/50 : système (EPHEMERAL = /var) / Longhorn.
+#
+# Disque système = NVMe serial 2129E5B83758 (~1 To, cf. node-01.yaml). Par défaut
+# EPHEMERAL grandit jusqu'à occuper tout le disque ; on le borne à 50 % et la
+# place restante devient un user volume Talos, monté sur /var/mnt/longhorn-system
+# et enregistré comme 2e disque Longhorn (kube/longhorn/README.md § 9).
+#
+# ⚠️ Talos n'applique un VolumeConfig EPHEMERAL qu'au PROVISIONNEMENT du volume :
+# sur un node déjà installé, ce patch ne réduit rien tant qu'EPHEMERAL n'a pas été
+# wipé (reset --system-labels-to-wipe=EPHEMERAL → perte d'etcd sur un control plane
+# unique). Procédure complète : talos/README.md § Partage du disque système.
+#
+# Ajouté au gen config via --config-patch-control-plane (comme node-01.yaml).
+machine:
+  kubelet:
+    extraMounts:
+      # Même bind rshared que /var/mnt/longhorn (common.yaml) : Longhorn exige la
+      # propagation de montage sur le chemin de ses disques.
+      - destination: /var/mnt/longhorn-system
+        type: bind
+        source: /var/mnt/longhorn-system
+        options: [bind, rshared, rw]
+---
+apiVersion: v1alpha1
+kind: VolumeConfig
+name: EPHEMERAL
+provisioning:
+  # Reste sur le disque système (défaut : match system_disk).
+  minSize: 2GiB
+  # Pourcentage de la taille du disque (validé par `talosctl validate` v1.14.2) : ~500 GB ici.
+  maxSize: 50%
+  # Pas de grow : sinon EPHEMERAL reprendrait la place du user volume.
+  grow: false
+---
+apiVersion: v1alpha1
+kind: UserVolumeConfig
+# Montage : /var/mnt/longhorn-system ; label de partition : u-longhorn-system.
+name: longhorn-system
+provisioning:
+  diskSelector:
+    match: system_disk
+  # Pas de maxSize → prend tout l'espace restant du disque (~499 GB).
+  minSize: 400GB
+filesystem:
+  type: xfs

@@ -1,0 +1,48 @@
+# Isolation du Postgres de la devbox (postgres.yaml) — entrée seulement.
+#
+# Seule la devbox parle à la base (5432). L'opérateur CNPG joint l'instance sur 8000
+# (status) et 5432 ; le kubelet fait les sondes sur 8000. Sortie libre (l'instance
+# manager parle au kube-apiserver) : le pod n'exécute que Postgres.
+#
+# Diagnostic : kubectl -n kube-system exec ds/cilium -- hubble observe --namespace dev --verdict DROPPED --last 50
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: devbox-pg
+  namespace: dev
+spec:
+  endpointSelector:
+    matchLabels:
+      cnpg.io/cluster: devbox-pg
+  ingress:
+    # 1) La devbox (psql, dbt, tests pytest).
+    - fromEndpoints:
+        - matchLabels:
+            app: devbox
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
+    # 2) Opérateur CloudNativePG (ns cnpg-system).
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: cnpg-system
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
+            - port: "8000"
+              protocol: TCP
+    # 3) Réplication entre instances (le jour où instances > 1).
+    - fromEndpoints:
+        - matchLabels:
+            cnpg.io/cluster: devbox-pg
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
+            - port: "8000"
+              protocol: TCP
+    # 4) Sondes du kubelet (node local).
+    - fromEntities:
+        - host

@@ -1,0 +1,11 @@
+# StorageClass des PV `local` posés à la main sur le HDD (/var/mnt/hdd, talos/patches/node-01-hdd.yaml).
+# Pas de provisioner : chaque PV est déclaré dans ce dossier, lié par nom (claimRef).
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-hdd
+provisioner: kubernetes.io/no-provisioner
+# Lien PV ↔ PVC au 1er pod (le scheduler tient compte de la nodeAffinity du PV).
+volumeBindingMode: WaitForFirstConsumer
+# Supprimer le PVC ne touche jamais aux fichiers du disque.
+reclaimPolicy: Retain

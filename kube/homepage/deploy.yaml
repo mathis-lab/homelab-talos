@@ -1,0 +1,7 @@
+# Déploiement CI de la brique (kube/deploy/README.md) : appliqué au merge sur main par kube-deploy.yml.
+mode: auto
+manifests:
+  - homepage.yaml
+restart:
+  # services.yaml est dans une ConfigMap : homepage ne la relit qu'au démarrage.
+  - homepage/deployment/homepage

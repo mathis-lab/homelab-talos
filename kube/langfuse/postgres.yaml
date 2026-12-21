@@ -1,0 +1,35 @@
+# Postgres de Langfuse — CloudNativePG (opérateur : ../cloudnative-pg).
+#
+# Base transactionnelle de Langfuse (utilisateurs, projets, clés API, prompts, scores) ;
+# les traces elles-mêmes vont dans ClickHouse. Joignable par les pods Langfuse seuls
+# (networkpolicy.yaml), aucune exposition tailnet.
+#
+# Identifiants : Secret `langfuse-pg-app` (user `langfuse`), généré par CNPG, lu tel quel
+# par values.yaml (postgresql.auth.existingSecret). Fuseau UTC (exigé par Langfuse) :
+# défaut des images CNPG.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: langfuse-pg
+  namespace: langfuse
+spec:
+  instances: 1 # → 3 une fois multi-node
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.4 # épinglé ; bump = changement dédié
+  priorityClassName: cluster-infra
+  storage:
+    storageClass: longhorn
+    size: 5Gi # Langfuse n'y garde que les métadonnées ; agrandir ici (extension en ligne)
+  resources:
+    requests:
+      cpu: 50m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+  postgresql:
+    parameters:
+      shared_buffers: 128MB
+      max_connections: "100"
+  bootstrap:
+    initdb:
+      database: langfuse
+      owner: langfuse # Secret langfuse-pg-app (username, password, uri)

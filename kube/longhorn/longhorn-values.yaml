@@ -1,0 +1,102 @@
+# Longhorn values pour cluster Talos (homelab)
+# Cluster mono-node aujourd'hui, prêt à passer à 3 nodes.
+#
+# Prérequis Talos (voir README.md) :
+#   - Extensions système iscsi-tools + util-linux-tools bakées dans l'image factory
+#   - Bind mount /var/mnt/longhorn (déjà présent dans talos/patches/common.yaml)
+#   - Disque dédié monté sur /var/mnt/longhorn (voir talos/patches/node-01.yaml)
+
+defaultSettings:
+  # On stocke les données sur le disque NVMe dédié monté par Talos,
+  # et PAS sur /var/lib/longhorn (qui vivrait sur le disque système éphémère).
+  defaultDataPath: /var/mnt/longhorn
+
+  # Nb de réplicas par volume. Mono-node -> 1 (pas de 2e node pour répartir).
+  # Une fois à 3 nodes, passer à 3 pour la vraie HA des données : Longhorn
+  # reconstruira alors automatiquement les réplicas manquants sur les nouveaux
+  # nodes (les volumes existants restent à modifier via l'UI ou par volume).
+  defaultReplicaCount: 1
+
+  # Anti-affinité de NODE stricte (false = hard) : un volume ne place jamais 2
+  # réplicas sur le même node. C'est ce qui garantit la vraie HA une fois à 3 nodes.
+  replicaSoftAntiAffinity: false
+  # Anti-affinité de ZONE en SOFT (true) — leçon : des nodes bare-metal n'ont
+  # PAS de label topology.kubernetes.io/zone. En hard (false), Longhorn refuse de
+  # placer 2 réplicas dans la « même zone » (zone vide partagée) → dès le 2e node,
+  # le 2e réplica ne schedule jamais → volumes « Degraded » en permanence. Soft =
+  # simple préférence ; l'anti-affinité de node suffit à répartir.
+  replicaZoneSoftAntiAffinity: true
+
+  # Localité des données : garder une copie locale au pod quand c'est possible
+  # (meilleures perfs de lecture).
+  defaultDataLocality: best-effort
+
+  # Garde-fou « disque physiquement plein » : Longhorn cesse de planifier sur un
+  # disque dont l'espace libre RÉEL passe sous 15 %. C'est CE réglage qui protège
+  # du vrai remplissage.
+  storageMinimalAvailablePercentage: 15
+  storageOverProvisioningPercentage: 100
+  # Réserve disque NON utilisable par Longhorn. Défaut Longhorn = 30 %, calibré
+  # pour un disque PARTAGÉ avec l'OS. Ici le NVMe est DÉDIÉ à Longhorn
+  # (/var/mnt/longhorn) → 30 % ≈ 280 Gi bloqués pour rien sur 1 To. 10 % suffit
+  # (tampon snapshots + rebuilds) ; le plancher physique reste les 15 % ci-dessus.
+  # ATTENTION : ne vaut que pour les disques enregistrés APRÈS (fresh install /
+  # nouveau node). Pour le disque EXISTANT, patch par disque → README §7.
+  # 2e disque (moitié du disque système) : ajouté par patch du node Longhorn, README § 9.
+  storageReservedPercentageForDefaultDisk: 10
+
+  # Sécurité : on évite de supprimer un node du scheduling Longhorn par accident.
+  nodeDownPodDeletionPolicy: delete-both-statefulset-and-deployment-pod
+
+  # Permet le drain propre d'un node lors des upgrades Talos.
+  nodeDrainPolicy: block-if-contains-last-replica
+
+persistence:
+  # StorageClass par défaut "longhorn". Aligné sur defaultReplicaCount :
+  # 1 en mono-node, à passer à 3 une fois à 3 nodes.
+  defaultClass: true
+  defaultClassReplicaCount: 1
+  defaultFsType: ext4
+  reclaimPolicy: Delete
+
+# Sidecars CSI = control plane élu par leader election (1 seul actif, les autres
+# en standby). Défaut Longhorn = 3 réplicas pour la HA -> sur 1 node ça fait 2
+# copies inutiles qui dorment. On force à 1 en mono-node ; repasser à 3 une fois
+# à 3 nodes pour retrouver la HA du control plane CSI.
+# NB : les composants "par node" (longhorn-manager, csi-plugin, instance-manager)
+# sont déjà des DaemonSets et scalent seuls, ne pas y toucher.
+csi:
+  attacherReplicaCount: 1
+  provisionerReplicaCount: 1
+  resizerReplicaCount: 1
+  snapshotterReplicaCount: 1
+
+# UI Longhorn. Exposée en ClusterIP par défaut ; on y accède via port-forward
+# (voir README.md). Passer en LoadBalancer/Ingress plus tard si besoin.
+service:
+  ui:
+    type: ClusterIP
+
+# En mono-node, le pre-upgrade checker peut bloquer les upgrades ; on le
+# désactive pour simplifier les `helm upgrade`.
+preUpgradeChecker:
+  jobEnabled: false
+
+longhornUI:
+  replicas: 1
+
+# Longhorn ≥ 1.13 : les contrôleurs cluster-wide (pods/PV) quittent le DaemonSet
+# longhorn-manager pour un Deployment `longhorn-global-manager` (1 leader élu).
+# Défaut = 3 réplicas (1 leader + 2 standby) → inutile sur 1 node. Repasser à 3
+# en multi-node. (Clé ignorée par les charts < 1.13.)
+longhornGlobalManager:
+  replicas: 1
+
+# Longhorn ≥ 1.13 : les NetworkPolicies INTERNES sont pilotées par
+# `restrictInternalTraffic` (défaut true, indépendant de `networkPolicies.enabled`).
+# Laissées actives, elles n'autorisent que les composants Longhorn → Prometheus ne peut
+# plus scraper longhorn-manager:9500 (TargetDown). Off : Cilium/Talos n'est pas dans la
+# liste validée par Longhorn. (Alternative : les garder + `metricsScrapeSources`.)
+networkPolicies:
+  enabled: false
+  restrictInternalTraffic: false

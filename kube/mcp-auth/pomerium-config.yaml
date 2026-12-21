@@ -1,0 +1,232 @@
+# Pomerium : serveur d'autorisation OAuth 2.1 des connecteurs Claude (MCP distants), connexion Google.
+# Une route par serveur MCP, chacune avec sa politique d'accès. Chargé dans le ConfigMap pomerium-config
+# (commande dans README.md) ; les secrets (shared/cookie secret, client Google) arrivent en variables d'env.
+
+# TLS terminé par le Gateway Cilium : Pomerium écoute en clair, l'issuer OAuth reste https://<host>.
+address: :8080
+insecure_server: true
+authenticate_service_url: https://auth.mathis-garcia.fr
+idp_provider: google
+
+# Clients OAuth, refresh tokens des connecteurs, sessions : sur le PVC, pour survivre à un redémarrage
+# (en mémoire, chaque redémarrage obligerait à reconnecter les connecteurs).
+databroker_storage_type: file
+databroker_storage_connection_string: file:///var/pomerium/databroker
+
+# Journal des décisions : qui a appelé quel outil MCP avec quels paramètres. L'API server ne voit que le
+# ServiceAccount mcp-kube, Grafana que son compte de service : c'est le seul lien personne → action.
+authorize_log_fields:
+  - check-request-id
+  - email
+  - host
+  - ip
+  - method
+  - path
+  - request-id
+  - session-id
+  - user
+  - mcp-method
+  - mcp-tool
+  - mcp-tool-parameters
+
+# Claude (claude.ai, Claude Code, Cowork) s'enregistre par CIMD (client_id = URL d'un document servi par
+# claude.ai) : domaine à autoriser. Pas d'enregistrement dynamique ouvert à n'importe qui.
+mcp_allowed_client_id_domains:
+  - claude.ai
+  # OpenHands (../systems/openhands/agent-setup.yaml) : document CIMD servi par la route juste dessous.
+  - auth.mathis-garcia.fr
+
+routes:
+  # Document CIMD du client OAuth OpenHands (agent-canvas, ../systems/openhands). Réponse directe, sans backend :
+  # le client_id EST cette URL, et Pomerium n'accepte que les redirect_uris listés ici (UI tailnet, admins only).
+  # Public sans auth : c'est le principe de CIMD (Pomerium lui-même vient le lire). Ne contient aucun secret.
+  - from: https://auth.mathis-garcia.fr
+    path: /oauth/clients/openhands.json
+    allow_public_unauthenticated_access: true
+    response:
+      status: 200
+      body: |
+        {
+          "client_id": "https://auth.mathis-garcia.fr/oauth/clients/openhands.json",
+          "client_name": "OpenHands (homelab)",
+          "redirect_uris": ["https://openhands.tailnet-xxxx.ts.net/api/mcp/oauth/redirect"],
+          "grant_types": ["authorization_code", "refresh_token"],
+          "response_types": ["code"],
+          "token_endpoint_auth_method": "none"
+        }
+    set_response_headers:
+      Content-Type: application/json
+      Cache-Control: max-age=300
+
+  # kubectl en ÉCRITURE (../mcp-kube) : droits = RBAC du ServiceAccount (cluster-admin aujourd'hui,
+  # sinon rbac.yaml borné). `pods_exec` autorisé (2026-10) : shell dans les pods, ex. la devbox.
+  - from: https://mcp-kube.mathis-garcia.fr
+    to: http://kubernetes-mcp-server.mcp-kube.svc.cluster.local:8000
+    mcp:
+      server:
+        path: /mcp
+        # 4 Ko par défaut : trop court pour un manifeste passé à resources_create_or_update.
+        max_request_bytes: 1048576
+    timeout: 120s
+    policy:
+      - allow:
+          or:
+            - email:
+                is: admin@example.com
+        # Pas de `deny` d'outil : la liste des outils est réduite côté serveur (`enabled_tools`,
+        # ../mcp-kube/kubernetes-mcp-server.yaml), ce qui allège aussi tools/list. nodes_log / nodes_stats_summary
+        # (nodes/proxy) ne sont plus coupés (2026-12) : en cluster-admin avec `pods_exec`, ils n'ouvrent rien de plus.
+        # Avec rbac.yaml seul, le RBAC refuse quand même nodes/proxy et pods/exec.
+
+  # Grafana du cluster en lecture (../mcp-monitoring) : métriques Prometheus, logs Loki, alertes, dashboards.
+  - from: https://mcp-monitoring.mathis-garcia.fr
+    to: http://mcp-grafana.mcp-monitoring.svc.cluster.local:8000
+    mcp:
+      server:
+        path: /mcp
+        # Requêtes PromQL/LogQL un peu longues.
+        max_request_bytes: 1048576
+    timeout: 120s
+    policy:
+      - allow:
+          or:
+            - email:
+                is: admin@example.com
+        # Outils d'écriture de mcp-grafana, déjà masqués par --disable-write : refusés aussi ici (Grafana est
+        # 100 % provisionné par les values, une écriture serait perdue au prochain helm upgrade).
+        deny:
+          or:
+            - mcp_tool:
+                in:
+                  - update_dashboard
+                  - create_folder
+                  - create_datasource
+                  - update_datasource
+                  - create_annotation
+                  - update_annotation
+                  - delete_annotation
+                  - create_snapshot
+                  - delete_snapshot
+                  - create_incident
+                  - update_incident
+                  - add_activity_to_incident
+                  - update_alert_group
+                  - alerting_manage_rules
+                  - alerting_manage_routing
+                  - alerting_manage_silences
+                  - install_plugin
+                  - grafana_api_request
+
+  # Navigateur Chromium headless (../mcp-browser) : UIs web du cluster par leur Service interne.
+  - from: https://mcp-browser.mathis-garcia.fr
+    to: http://playwright-mcp.mcp-browser.svc.cluster.local:8000
+    mcp:
+      server:
+        path: /mcp
+        # browser_fill_form / browser_type avec de longs textes.
+        max_request_bytes: 1048576
+    # Navigation jusqu'à 60 s (défaut playwright-mcp) + attente de chargement.
+    timeout: 120s
+    policy:
+      - allow:
+          or:
+            - email:
+                is: admin@example.com
+        # browser_run_code_unsafe exécute du JavaScript arbitraire dans le process Node du serveur (RCE dans le
+        # pod, hors navigateur) ; browser_file_upload lit des fichiers du conteneur. browser_evaluate (JS dans
+        # la page) reste permis.
+        deny:
+          or:
+            - mcp_tool:
+                in:
+                  - browser_run_code_unsafe
+                  - browser_file_upload
+
+  # n8n (../systems/n8n) : serveur MCP d'instance, via la passerelle n8n-mcp qui pose la clé API MCP du compte
+  # owner n8n (2e couche : seuls les workflows « Available in MCP »). Seul /mcp-server/http est relayé.
+  - from: https://mcp-n8n.mathis-garcia.fr
+    to: http://n8n-mcp.n8n.svc.cluster.local:8000
+    mcp:
+      server:
+        path: /mcp
+        # create_workflow_from_code / update_workflow : code de workflow complet.
+        max_request_bytes: 1048576
+    # execute_workflow attend la fin de l'exécution.
+    timeout: 300s
+    policy:
+      - allow:
+          or:
+            - email:
+                is: admin@example.com
+        # Destructifs : à faire dans l'UI (tailnet). Construire, tester, publier restent permis.
+        deny:
+          or:
+            - mcp_tool:
+                in:
+                  - archive_workflow
+                  - delete_agent
+                  - delete_data_table_column
+                  - delete_record
+                  - archive_record
+
+  # Zone DNS OVH mathis-garcia.fr (../mcp-dns) : lecture + écriture des enregistrements, tous droits sur
+  # la zone. Bornée par la clé API (zone seule).
+  # Pas de deny d'outil : les écritures sont l'objet du connecteur.
+  - from: https://mcp-dns.mathis-garcia.fr
+    to: http://mcp-dns.mcp-dns.svc.cluster.local:8000
+    mcp:
+      server:
+        path: /mcp
+    # Liste = un appel API OVH par enregistrement.
+    timeout: 120s
+    policy:
+      - allow:
+          or:
+            - email:
+                is: admin@example.com
+
+  # Projets dédiés, outils en LECTURE SEULE sur des données publiques. Code et CNP d'entrée dans leur
+  # repo : Fuel Watch (mathis-lab/fuel-watch, systems/mcp-fuel, au-dessus du GraphQL de la home) et
+  # Legidata (mathis-lab/legidata-opendata, kube/systems/mcp, au-dessus de son API). Pas de deny d'outil :
+  # aucun n'écrit.
+  - from: https://mcp-fuel.mathis-garcia.fr
+    to: http://mcp-fuel.portfolio.svc.cluster.local:8000
+    mcp:
+      server:
+        path: /mcp
+    timeout: 60s
+    policy:
+      - allow:
+          or:
+            - email:
+                is: admin@example.com
+
+  - from: https://mcp-legidata.mathis-garcia.fr
+    to: http://legidata-mcp.legidata.svc.cluster.local:8000
+    mcp:
+      server:
+        path: /mcp
+    timeout: 60s
+    policy:
+      - allow:
+          or:
+            - email:
+                is: admin@example.com
+
+  # SQL en LECTURE SEULE sur toute la base legidata (mathis-lab/legidata-opendata, kube/systems/mcp-sql : MCP Toolbox de
+  # Google, rôle Postgres legidata_sql sans droit d'écriture). Requêtes journalisées ici (mcp-tool-parameters).
+  # Pas de deny d'outil : la lecture seule tient au rôle, aucun outil n'écrit.
+  - from: https://mcp-legidata-sql.mathis-garcia.fr
+    to: http://legidata-mcp-sql.legidata.svc.cluster.local:8000
+    mcp:
+      server:
+        path: /mcp
+        # Longues requêtes SQL (CTE).
+        max_request_bytes: 1048576
+    # statement_timeout du rôle : 60 s.
+    timeout: 90s
+    policy:
+      - allow:
+          or:
+            - email:
+                is: admin@example.com

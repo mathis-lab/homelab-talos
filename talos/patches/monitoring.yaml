@@ -1,0 +1,27 @@
+# Patch Talos (OPTIONNEL) pour exposer les métriques du control plane à Prometheus.
+#
+# Sans ce patch, les cibles "down" dans Prometheus seront :
+#   - etcd
+#   - kube-controller-manager
+#   - kube-scheduler
+# Tout le reste du monitoring (kubelet, node-exporter, kube-state-metrics, apps,
+# logs, traces) fonctionne sans ce patch.
+#
+# Application (comme les autres patches, voir talos/README.md) :
+#   talosctl patch mc -p @talos/patches/monitoring.yaml --nodes <ip> --endpoints <ip>
+# ou en l'ajoutant à la génération de config (controlplane.yaml).
+cluster:
+  # controller-manager & scheduler écoutent par défaut sur 127.0.0.1 : on bind
+  # sur toutes les interfaces pour permettre le scrape intra-cluster (Prometheus
+  # scrape en HTTPS sur 10257 / 10259 avec insecureSkipVerify, cf. values kps).
+  controllerManager:
+    extraArgs:
+      bind-address: 0.0.0.0
+  scheduler:
+    extraArgs:
+      bind-address: 0.0.0.0
+  # etcd expose ses métriques en clair sur :2381 (pas d'auth cliente requise),
+  # ce qui évite de manipuler les certs clients etcd côté Prometheus.
+  etcd:
+    extraArgs:
+      listen-metrics-urls: http://0.0.0.0:2381

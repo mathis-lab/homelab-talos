@@ -1,0 +1,58 @@
+# RBAC Kubernetes pour le groupe impersonné par les grants Tailscale (mode auth).
+# À appliquer après configuration des grants dans acl-policy.jsonc.
+#
+# Les users du tailnet "group:homelab-users" sont impersonnés avec le groupe
+# "tailnet-users" (cf. grant tailscale.com/cap/kubernetes). Ce groupe est lié au
+# ClusterRole built-in "admin", mais UNIQUEMENT via des RoleBinding NAMESPACÉS sur
+# les workloads kube/systems/ (ollama, mongodb, redis). Pas de droit cluster-wide.
+# PAS sur `dev` : la devbox contient tes identifiants (token Claude…) → admins only.
+#
+# ClusterRole "admin" (built-in, agrégé) = gestion complète des ressources DU
+# namespace (Deployments, Services, Secrets, RoleBinding du ns…), SANS accès aux
+# ressources cluster-scoped (nodes, PV, ClusterRole…) ni aux autres namespaces.
+#
+# Conséquence : `kubectl get nodes` ou `kubectl get pods -A` seront Forbidden pour
+# un user ; seul `kubectl ... -n <ollama|mongodb|redis>` est autorisé.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tailnet-users-admin
+  namespace: ollama
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: admin
+subjects:
+  - kind: Group
+    name: tailnet-users
+    apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tailnet-users-admin
+  namespace: mongodb
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: admin
+subjects:
+  - kind: Group
+    name: tailnet-users
+    apiGroup: rbac.authorization.k8s.io
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tailnet-users-admin
+  namespace: redis
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: admin
+subjects:
+  - kind: Group
+    name: tailnet-users
+    apiGroup: rbac.authorization.k8s.io

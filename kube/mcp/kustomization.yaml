@@ -1,0 +1,13 @@
+# Racine des connecteurs Claude (MCP) et du shell ops-toolbox : ce que la CI kube-deploy applique à chaque merge
+# sur main (.github/workflows/kube-deploy.yml → kube/mcp/deploy.sh, tags d'image figés, sans prune).
+# Hors CI (admin, kube/mcp/README.md) : RBAC cluster-wide (mcp-kube/rbac.yaml,
+# */cluster-admin.yaml), Secrets, création des Namespace, kube/gateway (listeners partagés avec la demo).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../mcp-auth
+  - ../mcp-kube
+  - ../mcp-monitoring
+  - ../mcp-browser
+  - ../mcp-dns
+  - ../ops-toolbox

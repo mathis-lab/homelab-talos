@@ -1,0 +1,14 @@
+# Patch Talos pour metrics-server (CPU/RAM dans k9s et `kubectl top`).
+#
+# Active la rotation des certificats SERVEUR du kubelet : sans ça, le kubelet
+# sert ses métriques avec un cert auto-signé que metrics-server refuse
+#   -> "x509: certificate signed by unknown authority".
+# Avec la rotation, le kubelet demande un vrai cert signé par le cluster ; il
+# reste à l'approuver (kubelet-serving-cert-approver, cf. metrics-server/README).
+#
+# S'applique à TOUS les nodes (control plane + workers), comme common.yaml :
+#   ... --config-patch @talos/patches/metrics-server.yaml ...
+machine:
+  kubelet:
+    extraArgs:
+      rotate-server-certificates: "true"

@@ -1,0 +1,10 @@
+# Manifests de n8n réappliqués à chaque merge sur main (.github/workflows/kube-deploy.yml,
+# via ../kustomization.yaml). À la main : kube/systems/deploy.sh apply n8n
+# Tout nouveau manifest de l'app doit être ajouté ici, sinon la CI ne le voit pas.
+# Hors kustomize : la release helm n8n (values.yaml + postrender/), cf. README.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - networkpolicy.yaml
+  - mcp-gateway.yaml

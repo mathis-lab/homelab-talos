@@ -1,0 +1,41 @@
+# NVIDIA device plugin pour Talos (extensions nvidia-container-toolkit).
+# Expose nvidia.com/gpu comme ressource schedulable dans Kubernetes.
+#
+# Prérequis Talos :
+#   - extensions nonfree-kmod-nvidia + nvidia-container-toolkit
+#   - patch nvdia.yaml : modules kernel + label nvidia.com/gpu.present=true
+#     (sans NFD, le chart >= v0.15 ne schedule pas sinon — issue siderolabs/talos#12103)
+#
+# Chart épinglé : nvdp/nvidia-device-plugin v0.20.1 (cf. README).
+#
+# Talos : binaire CDI hook sous /usr/local/bin (Talos ≥ 1.14 ajoute aussi des
+# liens dans /usr/bin). Voir https://github.com/siderolabs/talos/issues/13021
+runtimeClassName: nvidia
+
+# /!\ La bonne clé est `cdi.nvidiaHookPath` (→ env NVIDIA_CDI_HOOK_PATH du
+# conteneur). L'ancienne `devicePlugin.env` n'a jamais été lue par le chart
+# (vérifié v0.17 → v0.20) : le workaround n'était PAS appliqué.
+cdi:
+  nvidiaHookPath: /usr/local/bin/nvidia-cdi-hook
+
+# Partage du GPU par time-slicing CUDA : la GTX 1660 Super est annoncée comme
+# 2 `nvidia.com/gpu` (Ollama + Jellyfin pour le transcodage NVENC/NVDEC).
+# - renameByDefault: false -> la ressource garde son nom `nvidia.com/gpu` : les
+#   pods existants (Ollama) n'ont rien à changer.
+# - failRequestsGreaterThanOne: true -> un pod qui demande 2 « GPU » est refusé
+#   (il n'aurait de toute façon qu'une seule carte).
+# /!\ Aucune isolation : la VRAM (6 Go) est commune à tous les pods. Ollama garde
+# un seul modèle chargé (OLLAMA_MAX_LOADED_MODELS=1), déchargé après 5 min
+# d'inactivité ; un transcodage prend ~0,3-0,5 Go. Cf. README § Partage du GPU.
+config:
+  map:
+    default: |-
+      version: v1
+      sharing:
+        timeSlicing:
+          renameByDefault: false
+          failRequestsGreaterThanOne: true
+          resources:
+            - name: nvidia.com/gpu
+              replicas: 2
+  default: default

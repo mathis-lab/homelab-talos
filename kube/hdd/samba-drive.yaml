@@ -1,0 +1,28 @@
+# Drive perso : TOUT le HDD (/var/mnt/hdd) en lecture-écriture pour Samba (kube/systems/samba).
+# Samba crée les dossiers d'usage à la racine (videos/ pour Jellyfin, cf. jellyfin-media.yaml).
+# Le PVC vit dans kube/systems/samba/samba.yaml (réappliqué par la CI) ; ce PV, cluster-wide,
+# est appliqué par un admin.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: samba-drive
+spec:
+  storageClassName: local-hdd
+  capacity:
+    storage: 7Ti
+  # Un seul pod écrit (Samba, strategy Recreate). RWO = par node : Jellyfin lit via son propre PV.
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  volumeMode: Filesystem
+  claimRef:
+    namespace: samba
+    name: samba-drive
+  local:
+    path: /var/mnt/hdd
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [talos-xb1-ib5]

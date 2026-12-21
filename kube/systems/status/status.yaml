@@ -1,0 +1,128 @@
+# status : dashboard one-page du cluster (code dans ./app, image construite par
+# .github/workflows/kube-deploy.yml). Lit Prometheus (kps) et l'API Kubernetes en
+# LECTURE SEULE ; exposé uniquement sur le tailnet (Ingress `status`,
+# ../../tailscale/ingress-dashboards.yaml).
+#
+#   kube/systems/deploy.sh apply status     # (tag d'image figé, cf. deploy.sh)
+#
+# PSA restricted : binaire statique sur distroless, non-root, FS en lecture seule.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: status
+  labels:
+    app.kubernetes.io/part-of: status
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: status
+  namespace: status
+---
+# Lecture seule, et seulement ce que la page affiche. Pas de secrets, configmaps ni
+# pods/log/exec. Les informers ont besoin de list + watch (get pour les relistes).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: status-reader
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "pods", "events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: status-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: status-reader
+subjects:
+  - kind: ServiceAccount
+    name: status
+    namespace: status
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: status
+  namespace: status
+  labels:
+    app.kubernetes.io/name: status
+spec:
+  replicas: 1 # sans état : passer à 2+ ne pose pas de problème une fois multi-node
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: status
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: status
+    spec:
+      serviceAccountName: status
+      # Pas de priorityClassName : outil de confort, premier évincé si le node manque de RAM.
+      # Image ghcr PRIVÉE : Secret docker-registry `ghcr-pull` (PAT read:packages), cf. README.
+      imagePullSecrets:
+        - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: status
+          # Tag IMMUABLE `sha-<commit>` injecté par kube/systems/deploy.sh (cf. devbox.yaml) :
+          # ne pas appliquer ce fichier à la main.
+          image: ghcr.io/mathis-lab/talos-status:set-by-deploy-sh
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PROMETHEUS_URL
+              value: http://kps-kube-prometheus-stack-prometheus.monitoring.svc:9090
+            - name: REFRESH
+              value: 10s
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 20m
+              memory: 48Mi
+            limits:
+              memory: 192Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: status
+  namespace: status
+spec:
+  selector:
+    app.kubernetes.io/name: status
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

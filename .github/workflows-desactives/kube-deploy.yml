@@ -1,0 +1,207 @@
+# Redéploiement des briques de kube/ (celles qui ont un deploy.yaml : infra, kube/systems, kube/mcp), au push sur
+# main (= merge). Remplace systems-deploy.yml et mcp-deploy.yml.
+# Aucun run sur les PR (choix de Mathis) : le diff et l'impact se présentent dans la PR, avant le merge.
+#
+#   detect  : briques touchées entre le commit d'avant et celui du push (kube/deploy/deploy.sh changed),
+#             mode `auto` seulement ; une brique `manual` touchée est signalée dans le résumé du run.
+#             workflow_dispatch : la brique demandée, quel que soit son mode.
+#             Rendu de TOUTES les briques (YAML valide, pas de Secret) : un descripteur cassé fait échouer le run.
+#   images  : images maison des briques à déployer (kube/systems, kube/mcp), tag IMMUABLE sha-<commit> calculé par
+#             deploy.sh (dernier commit touchant le contexte de build). Build + push seulement si ce tag n'existe
+#             pas encore sur ghcr. `latest` est AUSSI publié (lisibilité côté GitHub Packages), jamais déployé.
+#   deploy  : main uniquement, une brique à la fois dans l'ordre de deploy.sh : diff puis apply
+#             (pre → charts helm → manifests ; kubectl apply client-side SANS --prune ni delete ; helm upgrade
+#             --version --rollback-on-failure seulement si helm diff n'est pas vide, downgrade refusé). Les
+#             restarts déclarés (restart:) ne se font que si le diff des manifests n'est pas vide.
+#
+# Accès cluster SANS secret longue durée : nœud tailnet éphémère tag:ci-admin (identité fédérée OIDC dédiée,
+# sujet borné à main de ce repo), API server proxy de l'operator, impersonné dans
+# talos-infra-deployers (kube/deploy/ci-deployer.yaml : cluster-admin, les briques touchent CRDs et RBAC).
+# Mise en place (une fois, par un admin) : kube/deploy/README.md.
+name: kube-deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - kube/**
+      - '!kube/**/*.md'
+  workflow_dispatch:
+    inputs:
+      module:
+        description: "Brique à déployer (dossier de kube/ avec un deploy.yaml) : parties manual comprises, local refusées (PC admin)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kube-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  OPERATOR: k8s-operator-homelab
+
+jobs:
+  detect:
+    # Instantané public : le déploiement ne tourne que depuis le dépôt privé du cluster.
+    if: github.repository == 'mathis-lab/homelab-talos'
+    runs-on: ubuntu-latest
+    outputs:
+      modules: ${{ steps.list.outputs.modules }}
+      images: ${{ steps.list.outputs.images }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0   # git diff entre before et sha
+
+      - name: rendu de toutes les briques
+        run: |
+          kube/deploy/deploy.sh modules | while read -r m mode; do
+            echo "::group::$m ($mode)"
+            kube/deploy/deploy.sh render "$m" > "$RUNNER_TEMP/$m.yaml"
+            # Version d'un chart = celle de la table de kube/README.md (sinon la doc ment)
+            sed -n 's/^# helm: [^ ]* \([^ ]*\) --version \([^ ]*\).*/\1 \2/p' "$RUNNER_TEMP/$m.yaml" |
+              while read -r chart ver; do
+                grep -F "${chart#oci://}" kube/README.md | grep -qF "| $ver" \
+                  || echo "::warning::$m : $chart $ver absent de la table des versions de kube/README.md"
+              done
+            echo "::endgroup::"
+          done
+
+      - id: list
+        env:
+          EVENT: ${{ github.event_name }}
+          MODULE: ${{ inputs.module }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then
+            kube/deploy/deploy.sh render "$MODULE" > /dev/null   # refuse une brique inconnue
+            list="$MODULE"
+          else
+            list="$(kube/deploy/deploy.sh changed "$BEFORE" "$SHA" 2> manual.txt)"
+            cat manual.txt >&2
+          fi
+          json="$(printf '%s\n' "$list" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+          echo "modules=$json" >> "$GITHUB_OUTPUT"
+          # Images maison des briques retenues : [{brick, app, image, context, tag}]
+          imgs="$(for m in $list; do kube/deploy/deploy.sh images "$m"; done |
+            jq -Rsc 'split("\n") | map(select(length > 0) | split(" ") | {brick: .[0], app: .[1], image: .[2], context: .[3], tag: .[4]})')"
+          echo "images=$imgs" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Briques à déployer"
+            echo
+            if [ "$json" = "[]" ]; then echo "Aucune."; else printf -- '- `%s`\n' $list; fi
+            if [ "$imgs" != "[]" ]; then echo; echo "### Images maison"; echo; jq -r '.[] | "- `\(.image):\(.tag)`"' <<<"$imgs"; fi
+            if [ -s manual.txt ]; then echo; echo "### Briques manual touchées (non déployées)"; echo; sed 's/^/- /' manual.txt; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  images:
+    if: needs.detect.outputs.images != '[]'
+    needs: [detect]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        img: ${{ fromJSON(needs.detect.outputs.images) }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: docker/login-action@v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: need
+        env:
+          IMAGE: ${{ matrix.img.image }}
+          TAG: ${{ matrix.img.tag }}
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:$TAG" > /dev/null 2>&1; then
+            echo "build=false" >> "$GITHUB_OUTPUT"; echo "$IMAGE:$TAG déjà sur ghcr"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@v4.4.1
+        if: steps.need.outputs.build == 'true'
+
+      - uses: docker/build-push-action@v7.4.0
+        if: steps.need.outputs.build == 'true'
+        with:
+          context: ${{ matrix.img.context }}
+          platforms: linux/amd64
+          push: true
+          # latest = dernier build de main, affiché par GitHub ; jamais consommé par le cluster
+          tags: |
+            ${{ matrix.img.image }}:${{ matrix.img.tag }}
+            ${{ github.ref == 'refs/heads/main' && format('{0}:latest', matrix.img.image) || '' }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.img.app }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.img.app }}
+
+  deploy:
+    # Après les images (ou sans elles si aucune brique n'en a) ; jamais si un build a échoué.
+    if: >-
+      always() && github.ref == 'refs/heads/main' && needs.detect.result == 'success'
+      && needs.detect.outputs.modules != '[]'
+      && (needs.images.result == 'success' || needs.images.result == 'skipped')
+    needs: [detect, images]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # JWT GitHub → identité fédérée Tailscale
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0   # tags d'image = dernier commit du contexte
+
+      - uses: tailscale/github-action@v4
+        with:
+          # Identité fédérée DÉDIÉE (sujet repo:mathis-lab/homelab-talos:ref:refs/heads/main, tag tag:ci-admin).
+          oauth-client-id: ${{ secrets.TS_MCP_OAUTH_CLIENT_ID }}
+          audience: ${{ secrets.TS_MCP_AUDIENCE }}
+          tags: tag:ci-admin
+
+      # Mêmes versions que l'image ops-toolbox (kube/ops-toolbox/image/Dockerfile) : diff identique en CI et à la main.
+      - name: helm + helm-diff
+        env:
+          HELM_VERSION: v4.3.3
+          HELM_DIFF_VERSION: v3.15.16
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "$(curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz.sha256sum" | cut -d' ' -f1)  helm-${HELM_VERSION}-linux-amd64.tar.gz" | sha256sum -c -
+          tar -xzf "helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          sudo install -m 0755 linux-amd64/helm /usr/local/bin/helm
+          helm plugin install https://github.com/databus23/helm-diff --version "$HELM_DIFF_VERSION" --verify=false
+          helm version --short && helm diff version
+
+      - name: kubeconfig (API server proxy)
+        run: |
+          tailscale configure kubeconfig "$OPERATOR"
+          kubectl version
+          kubectl auth whoami
+
+      - name: diff + apply (une brique à la fois)
+        env:
+          MODULES: ${{ needs.detect.outputs.modules }}
+          # workflow_dispatch = lancement explicite : parties `manual` comprises ; `local` jamais en CI (deploy.sh).
+          DEPLOY_ALL: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+        run: |
+          for m in $(jq -r '.[]' <<<"$MODULES"); do
+            echo "::group::diff $m"
+            kube/deploy/deploy.sh diff "$m"
+            echo "::endgroup::"
+            echo "::group::apply $m"
+            kube/deploy/deploy.sh apply "$m"
+            echo "::endgroup::"
+          done

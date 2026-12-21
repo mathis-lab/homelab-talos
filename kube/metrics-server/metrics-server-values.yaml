@@ -1,0 +1,34 @@
+# metrics-server pour cluster Talos (homelab).
+#
+# Fournit l'API agrégée metrics.k8s.io que lisent `kubectl top` et k9s
+# (colonnes CPU/MEM, vue :pulse). Composant SÉPARÉ de Prometheus : k9s
+# n'interroge pas Prometheus pour ça.
+#
+# Chart : metrics-server/metrics-server (kubernetes-sigs).
+#
+# Pré-requis cluster : rotation des certs serveur du kubelet activée
+# (talos/patches/metrics-server.yaml) + approbateur de CSR déployé (cf. README).
+# Avec ça, AUCUN --kubelet-insecure-tls n'est nécessaire : le scrape est en TLS
+# vérifié.
+#
+# Priorité : on GARDE le défaut du chart (system-cluster-critical) — metrics-server
+# est une APIService agrégée (metrics.k8s.io) ; la rétrograder (ex. cluster-infra)
+# casserait HPA / `kubectl top` sous pression. cf. kube/priorityclasses/.
+args:
+  # Talos n'a pas toujours de DNS interne résoluble pour les nodes : on cible
+  # l'IP interne (le cert serveur kubelet la couvre via la rotation).
+  - --kubelet-preferred-address-types=InternalIP
+
+# Mono-node : 1 réplica suffit.
+# Multi-node : replicas: 2 + podAntiAffinity REQUIRED sur
+# app.kubernetes.io/name=metrics-server (sinon les 2 pods peuvent finir sur le même
+# node = HA bidon) + podDisruptionBudget { enabled: true, minAvailable: 1 }.
+# /!\ PAS de PDB minAvailable: 1 avec 1 seul réplica : il bloquerait tout drain.
+replicas: 1
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 128Mi

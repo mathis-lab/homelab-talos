@@ -1,0 +1,10 @@
+# Manifests de openhands réappliqués à chaque merge sur main (.github/workflows/kube-deploy.yml,
+# via ../kustomization.yaml). À la main : kube/systems/deploy.sh apply openhands
+# Tout nouveau manifest de l'app doit être ajouté ici, sinon la CI ne le voit pas.
+# Hors kustomize : la release helm (values.yaml), llm-profiles.yaml et agent-setup.yaml (Jobs one-shot,
+# ttlSecondsAfterFinished : le réappliquer à chaque merge le relancerait).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - networkpolicy.yaml

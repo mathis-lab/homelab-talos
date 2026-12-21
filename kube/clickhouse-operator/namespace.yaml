@@ -1,0 +1,11 @@
+# Namespace de l'opérateur ClickHouse, créé AVANT le chart (helm --create-namespace ne
+# pose pas les labels PSA). `restricted` : le manager tourne non root, sans capabilities,
+# FS racine en lecture seule, seccomp RuntimeDefault (défauts du chart).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: clickhouse-operator
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

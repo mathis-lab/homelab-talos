@@ -1,0 +1,109 @@
+# ops-toolbox : pod « shell » d'exploitation, sans port ni Service. Claude y lance kubectl / helm (+ diff) /
+# talosctl / hubble par le `pods_exec` du connecteur mcp-kube :
+#   pods_exec ns=ops-toolbox name=<pod> command=["sh","-c","kubectl get pods -A | grep -v Running"]
+# Une commande = un appel, sortie texte filtrable (grep, jq, yq) : bien moins de tokens que l'API outil par outil.
+#
+# Droits : ServiceAccount cluster-admin (./cluster-admin.yaml), talosconfig en rôle os:reader (Secret, README),
+# repo talos cloné en lecture (clé de déploiement, Secret). Les deux Secrets sont optionnels : sans eux, le pod
+# démarre quand même (kubectl/helm seuls).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ops-toolbox
+  namespace: ops-toolbox
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ops-toolbox
+  namespace: ops-toolbox
+  labels:
+    app.kubernetes.io/name: ops-toolbox
+    app.kubernetes.io/instance: ops-toolbox
+spec:
+  replicas: 1
+  # Pas d'état à garder : /repo et le HOME sont des emptyDir, recréés au démarrage.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ops-toolbox
+      app.kubernetes.io/instance: ops-toolbox
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ops-toolbox
+        app.kubernetes.io/instance: ops-toolbox
+    spec:
+      serviceAccountName: ops-toolbox
+      # Outil d'exploitation : doit rester joignable quand le node est sous pression (incident).
+      priorityClassName: cluster-infra
+      imagePullSecrets:
+        - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ops-toolbox
+          # Tag figé sha-<commit> injecté par kube/mcp/deploy.sh (jamais latest) : ne pas appliquer ce fichier seul.
+          image: ghcr.io/mathis-lab/talos-ops-toolbox:set-by-deploy-sh
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: HOME
+              value: /home/ops
+            - name: TALOSCONFIG
+              value: /etc/ops-toolbox/talos/talosconfig
+            - name: GIT_SSH_COMMAND
+              value: ssh -i /home/ops/.ssh/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
+            # Relay Hubble du chart Cilium (Service port 80 → 4245, sans TLS).
+            - name: HUBBLE_SERVER
+              value: hubble-relay.kube-system.svc.cluster.local:80
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              # helm diff / kubectl diff sur un gros chart (kube-prometheus-stack) montent à quelques centaines de Mi.
+              memory: 768Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: home
+              mountPath: /home/ops
+            - name: repo
+              mountPath: /repo
+            - name: tmp
+              mountPath: /tmp
+            - name: git
+              mountPath: /etc/ops-toolbox/git
+              readOnly: true
+            - name: talosconfig
+              mountPath: /etc/ops-toolbox/talos
+              readOnly: true
+      volumes:
+        - name: home
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: repo
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: git
+          secret:
+            secretName: ops-toolbox-git
+            optional: true
+            defaultMode: 0440
+        - name: talosconfig
+          secret:
+            secretName: ops-toolbox-talosconfig
+            optional: true
+            defaultMode: 0440

@@ -1,0 +1,17 @@
+# ⚠️ ServiceAccount ops-toolbox = cluster-admin : `kubectl apply`, `helm upgrade`, Secrets compris (helm stocke
+# ses releases dans des Secrets ; `helm diff` doit les lire). Même niveau que mcp-kube
+# (../mcp-kube/cluster-admin.yaml), dont le `pods_exec` est la seule porte d'entrée vers ce pod.
+# Règle n°1 de CLAUDE.md inchangée : toute mutation = fichier du repo (/repo), présentée et validée avant.
+# Retirer : kubectl delete -f kube/ops-toolbox/cluster-admin.yaml (le pod garde ses CLI, sans droits).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ops-toolbox-cluster-admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: ServiceAccount
+    name: ops-toolbox
+    namespace: ops-toolbox

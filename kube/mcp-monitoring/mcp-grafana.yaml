@@ -1,0 +1,101 @@
+# mcp-grafana : serveur MCP du Grafana du cluster (../monitoring, kps-grafana), joint uniquement par le
+# Pomerium partagé (../mcp-auth), qui porte l'OAuth du connecteur Claude. Lecture seule : Prometheus, Loki,
+# alertes, dashboards, recherche ; compte de service Grafana Viewer (Secret mcp-monitoring-grafana, README).
+#
+# Pas de bearer entre Pomerium et mcp-grafana (Pomerium retire l'en-tête Authorization sur une route MCP) :
+# seul le pod Pomerium de mcp-auth peut joindre ce port (CNP mcp-grafana). D'où une erreur SECURITY au
+# démarrage, tolérée en 2.x.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mcp-grafana
+  namespace: mcp-monitoring
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-grafana
+  namespace: mcp-monitoring
+  labels:
+    app.kubernetes.io/name: mcp-grafana
+    app.kubernetes.io/instance: mcp-grafana
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mcp-grafana
+      app.kubernetes.io/instance: mcp-grafana
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mcp-grafana
+        app.kubernetes.io/instance: mcp-grafana
+    spec:
+      serviceAccountName: mcp-grafana
+      priorityClassName: cluster-infra
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mcp-grafana
+          image: docker.io/grafana/mcp-grafana:2.0.2
+          # L'image démarre en SSE : les derniers flags gagnent. Host validé par Pomerium en amont.
+          args:
+            - --transport=streamable-http
+            - --address=0.0.0.0:8000
+            - --healthz-address=:8081
+            - --allowed-hosts=*
+            - --disable-write
+            - --enabled-tools=search,datasource,prometheus,loki,alerting,dashboard,navigation
+          env:
+            - name: GRAFANA_URL
+              value: http://kps-grafana.monitoring.svc.cluster.local
+            - name: GRAFANA_USAGE_STATS
+              value: disabled
+            - name: GRAFANA_SERVICE_ACCOUNT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: mcp-monitoring-grafana
+                  key: grafana-token
+          ports:
+            - name: http
+              containerPort: 8000
+            - name: healthz
+              containerPort: 8081
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-grafana
+  namespace: mcp-monitoring
+spec:
+  selector:
+    app.kubernetes.io/name: mcp-grafana
+    app.kubernetes.io/instance: mcp-grafana
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http

@@ -1,0 +1,140 @@
+# Grafana Alloy : agent unique (DaemonSet) qui
+#   - collecte les LOGS de tous les pods -> Loki
+#   - reçoit les TRACES OTLP des apps -> Tempo
+#
+# Adapté de l'ancienne conf (mêmes pipelines Flow) : découverte de logs élargie à
+# TOUT le cluster, endpoints internes recâblés (namespace monitoring), et label
+# cluster = "homelab".
+#
+# Les apps envoient leurs traces au Service "alloy" sur 4317 (gRPC) / 4318 (HTTP).
+
+# Controller du DaemonSet Alloy. Priorité de survie (cf. ../priorityclasses) :
+# Alloy = infra ops (collecte logs + traces de tout le cluster).
+controller:
+  priorityClassName: cluster-infra
+
+alloy:
+  # Ports OTLP ajoutés au Service alloy (point d'entrée des traces applicatives).
+  extraPorts:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+      protocol: TCP
+    - name: otlp-http
+      port: 4318
+      targetPort: 4318
+      protocol: TCP
+
+  configMap:
+    content: |-
+      // ----------------------------------------------------------
+      // LOGS -> LOKI (tous les namespaces)
+      // ----------------------------------------------------------
+      discovery.kubernetes "pods" {
+        role = "pod"
+      }
+
+      discovery.relabel "pod_logs" {
+        targets = discovery.kubernetes.pods.targets
+
+        rule {
+          source_labels = ["__meta_kubernetes_namespace"]
+          action        = "replace"
+          target_label  = "namespace"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_name"]
+          action        = "replace"
+          target_label  = "pod"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_container_name"]
+          action        = "replace"
+          target_label  = "container"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name"]
+          action        = "replace"
+          target_label  = "app"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_namespace", "__meta_kubernetes_pod_container_name"]
+          action        = "replace"
+          target_label  = "job"
+          separator     = "/"
+          replacement   = "$1"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
+          action        = "replace"
+          target_label  = "__path__"
+          separator     = "/"
+          replacement   = "/var/log/pods/*$1/*.log"
+        }
+        // Extrait le runtime (ex: containerd) du container_id -> label
+        // "container_runtime".
+        rule {
+          source_labels = ["__meta_kubernetes_pod_container_id"]
+          action        = "replace"
+          target_label  = "container_runtime"
+          regex         = "^(\\S+):\\/\\/.+$"
+          replacement   = "$1"
+        }
+      }
+
+      loki.source.kubernetes "pod_logs" {
+        targets    = discovery.relabel.pod_logs.output
+        forward_to = [loki.process.pod_logs.receiver]
+      }
+
+      loki.process "pod_logs" {
+        stage.static_labels {
+          values = { cluster = "homelab" }
+        }
+        forward_to = [loki.write.default.receiver]
+      }
+
+      loki.write "default" {
+        endpoint {
+          url = "http://loki.monitoring.svc.cluster.local:3100/loki/api/v1/push"
+        }
+      }
+
+      // ----------------------------------------------------------
+      // TRACES (OTLP) -> TEMPO
+      // ----------------------------------------------------------
+      otelcol.receiver.otlp "ingest" {
+        grpc { endpoint = "0.0.0.0:4317" }
+        http { endpoint = "0.0.0.0:4318" }
+
+        output {
+          traces = [otelcol.processor.memory_limiter.default.input]
+        }
+      }
+
+      // Garde-fou mémoire AVANT le batch : évite l'OOM d'Alloy en cas de pic
+      // de traces (refuse temporairement au lieu de gonfler sans fin).
+      otelcol.processor.memory_limiter "default" {
+        check_interval = "1s"
+        limit          = "1GiB"
+        spike_limit    = "256MiB"
+
+        output {
+          traces = [otelcol.processor.batch.default.input]
+        }
+      }
+
+      otelcol.processor.batch "default" {
+        output {
+          traces = [otelcol.exporter.otlp.tempo.input]
+        }
+      }
+
+      otelcol.exporter.otlp "tempo" {
+        client {
+          endpoint = "tempo.monitoring.svc.cluster.local:4317"
+          tls {
+            insecure = true
+          }
+        }
+      }

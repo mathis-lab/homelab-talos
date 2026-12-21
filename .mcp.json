@@ -1,0 +1,36 @@
+{
+  "mcpServers": {
+    "kubernetes": {
+      "type": "http",
+      "url": "https://mcp-kube.mathis-garcia.fr/mcp"
+    },
+    "grafana": {
+      "type": "http",
+      "url": "https://mcp-monitoring.mathis-garcia.fr/mcp"
+    },
+    "browser": {
+      "type": "http",
+      "url": "https://mcp-browser.mathis-garcia.fr/mcp"
+    },
+    "n8n": {
+      "type": "http",
+      "url": "https://mcp-n8n.mathis-garcia.fr/mcp"
+    },
+    "dns": {
+      "type": "http",
+      "url": "https://mcp-dns.mathis-garcia.fr/mcp"
+    },
+    "fuel": {
+      "type": "http",
+      "url": "https://mcp-fuel.mathis-garcia.fr/mcp"
+    },
+    "legidata": {
+      "type": "http",
+      "url": "https://mcp-legidata.mathis-garcia.fr/mcp"
+    },
+    "legidata-sql": {
+      "type": "http",
+      "url": "https://mcp-legidata-sql.mathis-garcia.fr/mcp"
+    }
+  }
+}

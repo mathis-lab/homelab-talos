@@ -1,0 +1,8 @@
+# Manifests de samba réappliqués à chaque merge sur main (.github/workflows/kube-deploy.yml,
+# via ../kustomization.yaml). À la main : kube/systems/deploy.sh apply samba
+# Tout nouveau manifest de l'app doit être ajouté ici, sinon la CI ne le voit pas.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - samba.yaml
+  - networkpolicy.yaml

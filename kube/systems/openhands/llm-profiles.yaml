@@ -1,0 +1,134 @@
+# Profils LLM d'OpenHands, déclarés ici au lieu d'être saisis dans l'UI.
+#
+# Les variables LLM_MODEL / LLM_BASE_URL de l'image sont IGNORÉES par Agent Canvas
+# (vérifié : réglage actif resté sur le défaut `gpt-5.6`). Les profils vivent dans
+# l'agent-server (~/.openhands/profiles/*.json, clés chiffrées avec OH_SECRET_KEY) :
+# on les crée par son API (POST /api/profiles/<nom>), qui gère le chiffrement.
+#
+# Job idempotent : un POST écrase le profil du même nom. Puis le profil ACTIVE est
+# activé. ttlSecondsAfterFinished le supprime ensuite → un nouveau `kubectl apply`
+# le relance (après un changement de profil, ou un PVC neuf).
+#
+#   kubectl apply -f kube/systems/openhands/llm-profiles.yaml
+#   kubectl -n openhands logs -f job/openhands-llm-profiles
+#
+# Prérequis : Secret openhands-keys (clé de session), CNP à jour (networkpolicy.yaml
+# autorise ce Job vers :8000).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openhands-llm-profiles
+  namespace: openhands
+data:
+  # Profil actif après le seed (modifiable ensuite dans l'UI).
+  ACTIVE: qwen4-pc
+  # Ollama du PC (RTX 4070 Ti), via la passerelle ollama-pc-http (kube/systems/ollama).
+  # Contexte Ollama du PC = 131072 (ollama-lab/.env) = entrée + sortie.
+  # Qwen4-35B-A3B (déc. 2026), même MoE 3B actifs que Qwen3.6, appels d'outils vérifiés.
+  # Ollama du PC >= 0.40.21 requis.
+  qwen4-pc.json: |
+    {
+      "include_secrets": true,
+      "llm": {
+        "model": "openai/qwen4:35b-a3b",
+        "base_url": "http://ollama-pc-http.ollama.svc.cluster.local:11434/v1",
+        "api_key": "local-llm",
+        "max_input_tokens": 114688,
+        "max_output_tokens": 16384
+      }
+    }
+  # Ancien défaut, gardé en repli (même Ollama du PC).
+  qwen3.6-pc.json: |
+    {
+      "include_secrets": true,
+      "llm": {
+        "model": "openai/qwen3.6:35b-a3b",
+        "base_url": "http://ollama-pc-http.ollama.svc.cluster.local:11434/v1",
+        "api_key": "local-llm",
+        "max_input_tokens": 114688,
+        "max_output_tokens": 16384
+      }
+    }
+  # Ollama du cluster (GTX 1660, 6 Go) : petit modèle, plus rapide, nettement moins
+  # fiable en agent. Contexte Ollama du cluster = 32768 (ollama.yaml).
+  qwen3.5-cluster.json: |
+    {
+      "include_secrets": true,
+      "llm": {
+        "model": "openai/qwen3.5:4b",
+        "base_url": "http://ollama.ollama.svc.cluster.local:11434/v1",
+        "api_key": "local-llm",
+        "max_input_tokens": 28672,
+        "max_output_tokens": 4096
+      }
+    }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: openhands-llm-profiles
+  namespace: openhands
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: openhands-llm-profiles
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: seed
+          image: curlimages/curl:8.22.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: SESSION_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: openhands-keys
+                  key: sessionApiKey
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              U=http://openhands.openhands.svc.cluster.local:8000
+              until curl -sf -o /dev/null "$U/alive"; do echo "attente d'OpenHands…"; sleep 5; done
+              for f in /profiles/*.json; do
+                n=$(basename "$f" .json)
+                echo "profil $n"
+                curl -sS --fail-with-body -X POST "$U/api/profiles/$n" \
+                  -H "X-Session-API-Key: $SESSION_API_KEY" \
+                  -H 'Content-Type: application/json' --data @"$f"
+                echo
+              done
+              A=$(cat /profiles/ACTIVE)
+              echo "activation $A"
+              curl -sS --fail-with-body -X POST "$U/api/profiles/$A/activate" \
+                -H "X-Session-API-Key: $SESSION_API_KEY"
+              echo
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: profiles
+              mountPath: /profiles
+              readOnly: true
+      volumes:
+        - name: profiles
+          configMap:
+            name: openhands-llm-profiles

@@ -1,0 +1,25 @@
+# Gateway DÉDIÉ au LAN de Jellyfin (HTTP :8096, host network Cilium), séparé de kube/gateway.
+#
+# Pourquoi pas un listener de plus sur cilium-gateway : Cilium fusionne tous les listeners HTTP
+# d'un même Gateway dans UNE RouteConfiguration Envoy. La redirection HTTPS (https-redirect,
+# attachée au seul :80) s'appliquait alors au :8096, et la route Jellyfin devenait une route
+# du :80 public (seulement masquée par la redirection). Cf. lesson.md #48.
+#
+# LAN seulement : la box ne redirige pas le 8096 (IPv4) et son pare-feu IPv6 n'ouvre que
+# TCP 80/443 vers le node. Ne JAMAIS ajouter de redirection 8096 sur la box.
+# Comme cilium-gateway, Cilium crée un Service NodePort pour ce Gateway (mode host network) :
+# port 3xxxx non redirigé par la box non plus.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: jellyfin-lan
+  namespace: jellyfin
+spec:
+  gatewayClassName: cilium
+  listeners:
+    - name: http-lan
+      protocol: HTTP
+      port: 8096
+      allowedRoutes:
+        namespaces:
+          from: Same

@@ -1,0 +1,160 @@
+// Politique tailnet — homelab (policy ACTIVE, poussée par kube/tailscale/acl.sh depuis le PC admin).
+// Adapter emails / groupes. Voir kube/tailscale/README.md.
+
+{
+  "groups": {
+    "group:homelab-admins": ["mathis-lab@github"],
+    "group:homelab-users": []
+  },
+
+  "tagOwners": {
+    "tag:k8s-operator": ["group:homelab-admins"],
+    // tag:k8s         = proxies INFRA (Grafana, Prometheus, Longhorn, Hubble…) → admins only
+    "tag:k8s": ["tag:k8s-operator"],
+    // tag:k8s-systems = proxies des ns systems (ollama, mongodb, redis) → admins + users
+    "tag:k8s-systems": ["tag:k8s-operator"],
+    // tag:k8s-devbox  = SSH de la devbox (contient tes identifiants) → admins only
+    "tag:k8s-devbox": ["tag:k8s-operator"],
+    // tag:ollama-pc   = Ollama du PC (GPU, docker compose ollama-lab, sidecar Tailscale).
+    //                   Nœud HORS cluster : owner = admins (porteurs de l'auth key).
+    "tag:ollama-pc": ["group:homelab-admins"],
+    // tag:ci          = nœuds éphémères des GitHub Actions de TOUS les repos (talos, legidata…),
+    //                   identité fédérée OIDC sans secret longue durée. Seul droit : kubectl via
+    //                   l'API server proxy, impersonné dans les groupes de déploiement bornés.
+    "tag:ci": ["group:homelab-admins"],
+    // tag:ci-admin    = nœud éphémère de la CI kube-deploy de mathis-lab/homelab-talos SEULE (identité
+    //                   fédérée dédiée, sujet borné à main). cluster-admin (talos-infra-deployers) : jamais
+    //                   partagé avec les CI des autres repos, contrairement à tag:ci.
+    "tag:ci-admin": ["group:homelab-admins"]
+  },
+
+  // Proxies Ingress/Service — auto-approve si besoin (mode HA ProxyGroup).
+  "autoApprovers": {
+    "services": {
+      "tag:k8s": ["tag:k8s"],
+      "tag:k8s-systems": ["tag:k8s-systems"],
+      "tag:k8s-devbox": ["tag:k8s-devbox"]
+    }
+  },
+
+  "grants": [
+    // --- kubectl : admins → cluster-admin via impersonation system:masters ---
+    {
+      "src": ["group:homelab-admins"],
+      "dst": ["tag:k8s-operator"],
+      "ip": ["tcp:443"],
+      "app": {
+        "tailscale.com/cap/kubernetes": [{
+          "impersonate": {
+            "groups": ["system:masters"]
+          }
+        }]
+      }
+    },
+
+    // --- kubectl : users → admin RESTREINT aux ns systems (RBAC rbac-tailnet-users.yaml) ---
+    // L'impersonation injecte le groupe "tailnet-users", lié au ClusterRole "admin"
+    // via des RoleBinding namespacés (ollama/mongodb/redis) — pas de droit cluster-wide.
+    // /!\ Deux groupes = deux entrées de liste (l'ancienne valeur était UNE chaîne
+    //     "tailnet-readers, tailnet-users" → un groupe inexistant, aucun droit).
+    {
+      "src": ["group:homelab-users"],
+      "dst": ["tag:k8s-operator"],
+      "ip": ["tcp:443"],
+      "app": {
+        "tailscale.com/cap/kubernetes": [{
+          "impersonate": {
+            "groups": ["tailnet-readers", "tailnet-users"]
+          }
+        }]
+      }
+    },
+
+    // --- kubectl : CI GitHub (tag:ci, un seul tag pour tous les repos) → groupes de déploiement ---
+    // Chaque groupe n'a que des droits bornés (RBAC versionné, appliqué par un admin) :
+    //   legidata-deployers      → ns legidata (mathis-lab/legidata-opendata, kube/bootstrap/rbac-deployer.yaml)
+    //   portfolio-deployers     → ns portfolio (mathis-lab/fuel-watch, bootstrap/rbac-deployer.yaml)
+    // Pas de Secrets, pas de RBAC, pas de delete. Toute CI tag:ci reçoit TOUS ces groupes
+    // (choix assumé : un seul tag de CI) ; l'identité fédérée de chaque repo est bornée à main.
+    {
+      "src": ["tag:ci"],
+      "dst": ["tag:k8s-operator"],
+      "ip": ["tcp:443"],
+      "app": {
+        "tailscale.com/cap/kubernetes": [{
+          "impersonate": {
+            "groups": ["legidata-deployers", "portfolio-deployers"]
+          }
+        }]
+      }
+    },
+
+    // --- kubectl : CI kube-deploy de talos (tag:ci-admin) ---
+    //   talos-infra-deployers (kube/deploy/ci-deployer.yaml) : cluster-admin (toutes les briques de kube/)
+    {
+      "src": ["tag:ci-admin"],
+      "dst": ["tag:k8s-operator"],
+      "ip": ["tcp:443"],
+      "app": {
+        "tailscale.com/cap/kubernetes": [{
+          "impersonate": {
+            "groups": ["talos-infra-deployers"]
+          }
+        }]
+      }
+    },
+
+    // --- dashboards INFRA (tag:k8s : Grafana, Prometheus, Longhorn, Hubble…) : admins only ---
+    // + SMB 445 : drive perso Samba (kube/systems/samba, Service samba-ext).
+    {
+      "src": ["group:homelab-admins"],
+      "dst": ["tag:k8s"],
+      "ip": ["tcp:443", "tcp:80", "tcp:445"]
+    },
+
+    // --- SYSTEMS (tag:k8s-systems : ns ollama/mongodb/redis) : admins + users ---
+    // Dashboards web (80/443), MongoDB (27017), Redis (6379) — proxies tagués
+    // tag:k8s-systems (ingress-dashboards.yaml + expose-tcp.yaml).
+    {
+      "src": ["group:homelab-admins", "group:homelab-users"],
+      "dst": ["tag:k8s-systems"],
+      "ip": ["tcp:80", "tcp:443", "tcp:27017", "tcp:6379"]
+    },
+
+    // --- OLLAMA PC (tag:ollama-pc) : HTTPS 443 uniquement ---
+    // Admins + users depuis leurs appareils, et les pods du cluster via un proxy
+    // egress tagué tag:k8s-systems (Service ExternalName tailnet-fqdn).
+    {
+      "src": ["group:homelab-admins", "group:homelab-users", "tag:k8s-systems"],
+      "dst": ["tag:ollama-pc"],
+      "ip": ["tcp:443"]
+    },
+
+    // --- DEVBOX (tag:k8s-devbox) : SSH, admins ONLY ---
+    {
+      "src": ["group:homelab-admins"],
+      "dst": ["tag:k8s-devbox"],
+      "ip": ["tcp:22"]
+    },
+
+    // Chaque membre accède à ses propres devices (iphone ↔ pc, etc.).
+    // /!\ grants : pas de ":port" dans dst — les ports vont dans "ip".
+    // Ancienne syntaxe ACL "autogroup:self:*" → dst "autogroup:self" + ip ["*"]
+    {
+      "src": ["autogroup:member"],
+      "dst": ["autogroup:self"],
+      "ip": ["*"]
+    }
+  ],
+  // Define users and devices that can use Tailscale SSH.
+	"ssh": [
+		// Allow all users to SSH into their own devices in check mode.
+		// Comment this section out if you want to define specific restrictions.
+		{
+			"action": "check",
+			"src":    ["autogroup:member"],
+			"dst":    ["autogroup:self"],
+			"users":  ["autogroup:nonroot", "root"]
+		}
+	]
+}

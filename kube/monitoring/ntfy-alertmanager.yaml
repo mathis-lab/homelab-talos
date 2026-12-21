@@ -1,0 +1,101 @@
+# Bridge Alertmanager → ntfy (xenrox/ntfy-alertmanager).
+#
+# Pourquoi : ntfy n'a PAS de receiver natif Alertmanager. Ce petit service reçoit
+# les webhooks Alertmanager (cf. receiver "ntfy" dans kube-prometheus-stack-values)
+# et les publie sur un topic ntfy, joliment formatés (priorité, tags, "résolu").
+#
+# Config = ConfigMap VERSIONNÉE (committée) : avec le ntfy self-host SANS auth
+# derrière le tailnet, le fichier ne contient AUCUN secret (juste une URL de
+# service interne + un nom de topic). Montée en fichier de config au chemin par
+# défaut lu par le binaire : /etc/ntfy-alertmanager/config.
+# /!\ Si un jour ntfy est protégé (access-token) ou l'API Alertmanager
+# authentifiée (silences) : ces credentials redeviennent secrets → les sortir
+# d'ici vers un Secret (cf. README).
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ntfy-alertmanager-config
+  namespace: monitoring
+data:
+  # Format scfg. Clé "config" → fichier /etc/ntfy-alertmanager/config.
+  config: |
+    base-url https://alertmanager.tailnet-xxxx.ts.net
+    http-address :8080
+    alert-mode single
+
+    ntfy {
+        # Service interne du serveur ntfy self-host (kube/monitoring/ntfy-server.yaml).
+        server http://ntfy.monitoring.svc.cluster.local
+        topic homelab-alerts
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ntfy-alertmanager
+  namespace: monitoring
+  labels:
+    app: ntfy-alertmanager
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ntfy-alertmanager
+  template:
+    metadata:
+      labels:
+        app: ntfy-alertmanager
+    spec:
+      # Priorité de survie (cf. ../priorityclasses) : bridge d'alerting.
+      priorityClassName: cluster-infra
+      # Durcissement PSA "restricted" : simple bridge webhook sur :8080, aucun
+      # privilège requis. Config en ConfigMap read-only → pas de fsGroup nécessaire.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 2121
+        runAsGroup: 2121
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ntfy-alertmanager
+          # Tag FIGÉ (pas :latest/:dev). Registre Forgejo du projet.
+          # NB : le registre tague SANS préfixe "v" (1.0.0, pas v1.0.0).
+          image: code.xenrox.net/xenrox/ntfy-alertmanager:1.0.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - containerPort: 8080
+              name: http
+          volumeMounts:
+            - name: config
+              mountPath: /etc/ntfy-alertmanager
+              readOnly: true
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+      volumes:
+        - name: config
+          configMap:
+            # Clé "config" → fichier /etc/ntfy-alertmanager/config (chemin par défaut).
+            name: ntfy-alertmanager-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ntfy-alertmanager
+  namespace: monitoring
+  labels:
+    app: ntfy-alertmanager
+spec:
+  selector:
+    app: ntfy-alertmanager
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

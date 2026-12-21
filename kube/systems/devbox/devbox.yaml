@@ -1,0 +1,198 @@
+# Devbox : machine de dev distante, accessible en SSH UNIQUEMENT, via le tailnet.
+#
+# Usage visé : `ssh dev@devbox.<tailnet>.ts.net` depuis le PC (terminal, VS Code
+# Remote-SSH) et Claude Code dans la devbox :
+#   - image dédiée (Ubuntu 26.04 + node LTS + git/gh + claude + mongosh + redis-cli),
+#     buildée par GitHub Actions → plus d'apt-get au boot ;
+#   - sshd en PID 1, clé publique montée en LECTURE SEULE depuis un Secret ;
+#   - URIs Mongo / Redis / Postgres legidata injectées par le pod (Secret devbox-secrets) ;
+#   - Postgres de dev dédié (postgres.yaml, CNPG, 100Gi) pour les projets de dev ;
+#   - isolation réseau Cilium (networkpolicy.yaml).
+# Plus de code-server, plus de NodePort : AUCUNE exposition hors tailnet.
+#
+# ⚠️ Le nom du StatefulSet (`devbox`), du ns (`dev`) et le volumeClaimTemplate (`home`,
+#    50Gi, longhorn) sont IDENTIQUES à l'ancienne devbox code-server → le PVC
+#    `home-devbox-0` existant est REPRIS (même uid 1000), aucune donnée perdue.
+#    Ne pas les changer (volumeClaimTemplates est immuable).
+#
+# Prérequis (cf. README) : Secrets `devbox-ssh` et `devbox-secrets` dans le ns `dev`.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dev
+  labels:
+    # PSA `baseline` : le conteneur tourne en root (sshd sur :22, `sudo apt` ponctuel)
+    # mais rien qui permette de sortir vers le node (privileged, hostPath, hostNetwork…).
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: baseline
+    pod-security.kubernetes.io/audit: baseline
+---
+# Variables NON SECRÈTES, injectées dans le pod et re-exportées dans les sessions SSH
+# par l'entrypoint (~/.devbox-env). Les secrets (URIs avec mot de passe, token Claude)
+# vivent dans le Secret `devbox-secrets`, créé à la main HORS git (cf. README).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: devbox-env
+  namespace: dev
+data:
+  TZ: Europe/Paris
+  # Redis homelab (kube/systems/redis) — mot de passe dans devbox-secrets.
+  REDIS_HOST: redis.redis.svc.cluster.local
+  REDIS_PORT: "6379"
+  # Ollama homelab (kube/systems/ollama) — LLM local, API compatible OpenAI.
+  OLLAMA_HOST: http://ollama.ollama.svc.cluster.local:11434
+  # Postgres de dev de la devbox (postgres.yaml, CNPG) : URL dans devbox-secrets
+  # (DEVBOX_PG_URL, avec mot de passe), pas de PG* génériques (plusieurs Postgres joignables).
+  # Dossier où tourne Claude Remote Control (image/devbox-rc) et où démarrent les
+  # sessions lancées depuis claude.ai. PAS le HOME : Claude n'y mémorise jamais la
+  # confiance → RC resterait bloqué au boot sur « Trust /home/dev? [y/N] ».
+  CLAUDE_RC_DIR: /home/dev/workspace
+  # Identité git des commits faits sur la devbox (sessions RC comprises) : sans elle,
+  # `git commit` échoue (« Author identity unknown »), aucun ~/.gitconfig ne la porte.
+  # Adresse noreply GitHub, déjà publique dans l'historique des repos.
+  GIT_AUTHOR_NAME: Mathis Garcia
+  GIT_AUTHOR_EMAIL: 79007777+mathis-lab@users.noreply.github.com
+  GIT_COMMITTER_NAME: Mathis Garcia
+  GIT_COMMITTER_EMAIL: 79007777+mathis-lab@users.noreply.github.com
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: devbox
+  namespace: dev
+  labels:
+    app: devbox
+spec:
+  serviceName: devbox
+  replicas: 1
+  selector:
+    matchLabels:
+      app: devbox
+  template:
+    metadata:
+      labels:
+        app: devbox
+    spec:
+      priorityClassName: devbox-critical # juste sous mongodb-critical, cf. ../../priorityclasses
+      # Laisse le temps de fermer proprement les sessions SSH en cours.
+      terminationGracePeriodSeconds: 30
+      # Pas de token ServiceAccount dans la devbox : elle n'a rien à demander à l'API
+      # Kubernetes (et la CNP lui interdit de toute façon le kube-apiserver).
+      automountServiceAccountToken: false
+      # Image ghcr PRIVÉE : Secret docker-registry `ghcr-pull` (PAT read:packages),
+      # créé HORS git — cf. README § Secrets.
+      imagePullSecrets:
+        - name: ghcr-pull
+      # PAS de securityContext.fsGroup : le conteneur démarre en root et l'entrypoint
+      # donne le HOME à `dev` (uid/gid 1000) lui-même. Un fsGroup faisait passer TOUT le
+      # PVC en g+rw (clé SSH en 660 → ignorée par ssh) à chaque (re)montage par le kubelet,
+      # même pod en marche : l'entrypoint remet le HOME en 755 (exigé par sshd), donc
+      # `OnRootMismatch` voyait toujours un écart → chmod récursif (cf. lesson.md § 44).
+      containers:
+        - name: devbox
+          # Image buildée au merge par .github/workflows/kube-deploy.yml. Tag IMMUABLE
+          # `sha-<commit>` (dernier commit touchant ./image), injecté par kube/systems/deploy.sh :
+          # ne pas appliquer ce fichier à la main (le tag ci-dessous n'existe pas, exprès).
+          # Rollback = revert du commit de l'image, puis merge.
+          image: ghcr.io/mathis-lab/talos-devbox:set-by-deploy-sh
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: ssh
+              containerPort: 22
+          envFrom:
+            - configMapRef:
+                name: devbox-env
+            - secretRef:
+                name: devbox-secrets
+          readinessProbe:
+            tcpSocket:
+              port: ssh
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: ssh
+            initialDelaySeconds: 20
+            periodSeconds: 30
+          resources:
+            # Forme « machine de dev », PRIORITAIRE (cœur du repo) :
+            # - mémoire request 4Gi = socle GARANTI (scheduler) et protection sous
+            #   pression : le kubelet évince d'abord les pods AU-DELÀ de leur request,
+            #   et l'OOM-killer vise d'abord les petites requests. Pic mesuré 2,9Gi
+            #   sur 30 j (2026-10-29) : 4Gi couvre plusieurs sessions Claude Code +
+            #   LSP + un gros build sans sortir du socle.
+            # - limit 14Gi = marge de burst (build next/esbuild + tests en parallèle) ;
+            #   au-delà c'est un OOMKill du conteneur = sessions SSH perdues.
+            # - limite CPU assumée (un build qui prend tous les cœurs ne doit pas
+            #   affamer le node), ephemeral-storage borné (un apt/npm qui dérape ne
+            #   remplit pas le disque système ; le workspace, lui, est sur le PVC).
+            # Budget node (mono-node, ~30,6Gi allocatable) : cf. README § Ressources.
+            requests:
+              cpu: 500m
+              memory: 4Gi
+              ephemeral-storage: 1Gi
+            limits:
+              cpu: "6"
+              memory: 14Gi
+              ephemeral-storage: 8Gi
+          volumeMounts:
+            # Workspace persistant = HOME (code, node_modules, caches, config Claude,
+            # clés d'hôte sshd).
+            - name: home
+              mountPath: /home/dev
+            # authorized_keys en LECTURE SEULE : même compromise, la devbox ne peut pas
+            # s'ajouter une clé d'accès (cf. image/sshd_config).
+            # subPath : monté en dossier, un fsGroup rendrait /etc/devbox world-writable
+            # (drwxrwsrwt) → sshd StrictModes : « bad ownership or modes for directory
+            # /etc/devbox » → publickey refusé. Plus de fsGroup, mais on garde le subPath.
+            - name: ssh-authorized-keys
+              mountPath: /etc/devbox/authorized_keys
+              subPath: authorized_keys
+              readOnly: true
+            # /dev/shm : 64Mi par défaut → Chromium/Playwright plantent. Décompté de la
+            # limite mémoire du conteneur.
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: ssh-authorized-keys
+          secret:
+            secretName: devbox-ssh
+            defaultMode: 0444
+            items:
+              - key: authorized_keys
+                path: authorized_keys
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+  # Home persistant (Longhorn). IDENTIQUE à l'ancienne devbox (immuable) → PVC repris.
+  volumeClaimTemplates:
+    - metadata:
+        name: home
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: longhorn
+        resources:
+          requests:
+            # Agrandir = patcher le PVC (Longhorn étend en ligne), pas ce fichier.
+            storage: 50Gi
+---
+# Service gouvernant (headless) du StatefulSet — interne uniquement.
+# L'accès SSH depuis le tailnet passe par le Service `devbox-ssh-ts`
+# (../../tailscale/expose-tcp.yaml, proxy TCP Tailscale).
+apiVersion: v1
+kind: Service
+metadata:
+  name: devbox
+  namespace: dev
+  labels:
+    app: devbox
+spec:
+  clusterIP: None
+  selector:
+    app: devbox
+  ports:
+    - name: ssh
+      port: 22
+      targetPort: ssh

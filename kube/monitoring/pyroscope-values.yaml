@@ -1,0 +1,75 @@
+# Pyroscope monolithique (chart grafana/pyroscope 1.21.0, single binary) — profiling
+# continu. OPTIONNEL : 4e pilier de la stack.
+#
+# POURQUOI : ni Prometheus ni Tempo ne répondent à « QUEL code détient les octets encore
+# vivants ». Prometheus dit combien, Tempo dit où passe le temps ; Pyroscope
+# `inuse_space` dit quelle pile d'allocation tient la mémoire vivante (fuites).
+#
+# MODE DE COLLECTE : push depuis le SDK de l'app (ex. `@pyroscope/nodejs`), PAS d'eBPF :
+#   - l'eBPF ne symbolise pas les stacks JIT (V8…) et ne produit AUCUN profil mémoire ;
+#   - le sous-chart `alloy` est donc désactivé : il déploierait un DaemonSet privilégié
+#     inutile, et il y a déjà une release `alloy` dans ce namespace (logs + traces).
+#   → Sans app instrumentée, Pyroscope ne reçoit rien : ne le déployer que si besoin.
+#
+# COHÉRENCE STACK : même parti pris que Loki (SingleBinary) et Tempo (monolithique) —
+# un seul binaire, stockage local sur PVC Longhorn, pas de S3.
+
+pyroscope:
+  replicaCount: 1
+
+  # Priorité de survie (cf. ../priorityclasses) : outil de diagnostic = infra ops.
+  priorityClassName: cluster-infra
+
+  # Flags vérifiés contre `docker run --rm grafana/pyroscope:1.21.0 -help`.
+  # Le chart les rend en `-<clé>=<valeur>`.
+  extraArgs:
+    # Le chart met `debug` par défaut : très bavard, et Alloy pousse tout dans Loki.
+    log.level: info
+
+    # Rétention des blocs, alignée sur Tempo (7 jours).
+    compactor.blocks-retention-period: 168h
+
+    # GARDE-FOU DISQUE — évite de rejouer le PVC plein (cf. leçon Tempo) : Pyroscope
+    # supprime ses plus vieux blocs dès qu'il reste moins que ce seuil. Le défaut est
+    # 10 GiB : sur un PVC de 10Gi il purgerait en permanence. 1 GiB = 10 %.
+    pyroscopedb.retention-policy-min-free-disk-gb: "1"
+
+  persistence:
+    enabled: true
+    # `storageClassName` n'est pas documenté dans les values du chart mais il EST
+    # rendu dans le volumeClaimTemplate.
+    storageClassName: longhorn
+    size: 10Gi
+
+  # Si le pod se fait OOM-killer, augmenter la limite AVANT de réduire la rétention.
+  resources:
+    limits:
+      memory: 2Gi
+    requests:
+      cpu: 100m
+      memory: 256Mi
+
+  # Un seul réplica + un PDB `maxUnavailable: 1` (défaut du chart) = drain bloqué.
+  podDisruptionBudget:
+    enabled: false
+
+# eBPF inutile (cf. en-tête) + collision avec la release `alloy` du namespace.
+alloy:
+  enabled: false
+# Ancien sous-chart Grafana Agent, remplacé par `alloy` en amont : désactivé aussi.
+agent:
+  enabled: false
+
+# Stockage local sur le PVC Longhorn, pas de S3/MinIO.
+minio:
+  enabled: false
+
+# Pyroscope se consulte DANS Grafana (datasource + app plugin, cf. values kps).
+# Pas d'Ingress propre.
+ingress:
+  enabled: false
+
+# ServiceMonitor ACTIVÉ : sans scrape, impossible d'alerter sur « il n'ingère plus »
+# ou « son PVC se remplit » (la panne silencieuse de Tempo, rejouée).
+serviceMonitor:
+  enabled: true

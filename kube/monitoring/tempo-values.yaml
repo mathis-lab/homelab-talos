@@ -1,0 +1,83 @@
+# Tempo monolithique (single binary) pour les traces.
+#
+# Chart : grafana-community/tempo **2.x** (Tempo 2.10). Le chart grafana/tempo est
+# déprécié et repris par grafana-community. On reste VOLONTAIREMENT en 2.x : le
+# chart 3.x embarque Tempo 3.0, qui supprime l'ingester et le compactor
+# (`tempo.ingester` ci-dessous → `tempo.liveStore`, `memBallastSizeMbs` retiré) et
+# change les métriques dont dépend alert-rules/tempo-alert-rules.yaml
+# (`tempo_ingester_failed_flushes_total`). Migration Tempo 3 = chantier dédié.
+#
+# SIMPLIFICATION vs l'ancienne conf : on a RETIRÉ le metrics-generator et le
+# service-graph (instables / "pas assez matures" dans ton cas). Ici Tempo ne fait
+# QUE stocker et servir les traces ; les métriques restent gérées par Prometheus.
+#
+# Stockage local des traces sur PVC Longhorn.
+#
+# /!\ Leçon (incident 2026-09-10) : PVC Tempo plein → WAL coincé sur des
+# blocs réessayés à l'infini → Tempo continue d'INGÉRER mais ne sert PLUS AUCUNE
+# trace, sans se réparer seul. D'où les garde-fous ci-dessous (resources, blocs
+# courts, plafond d'ingestion) + alert-rules/tempo-alert-rules.yaml.
+#
+# /!\ `volumeClaimTemplates` est IMMUABLE sur un StatefulSet : changer `size` puis
+# `helm upgrade` échoue. Procédure dans README.md § « Agrandir le PVC Tempo ».
+persistence:
+  enabled: true
+  storageClassName: longhorn
+  size: 10Gi
+
+# Priorité de survie (cf. ../priorityclasses) : infra ops (les traces).
+priorityClassName: cluster-infra
+
+tempo:
+  retention: 168h # 7 jours de traces
+
+  # Défaut du chart = `resources: {}` → QoS BestEffort : premier évincé sous
+  # pression mémoire, et aucun plafond. Requests basses + limite large = Burstable.
+  # Le ballast (memBallastSizeMbs: 1024 par défaut) compte dans le working set.
+  # Si ContainerNearMemoryLimit tire sur tempo, monter la limite (6Gi tiennent un pic de 3,6 Go).
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      memory: 3Gi
+
+  # Blocs plus courts = le WAL se vide plus souvent. Correctif direct du mode de
+  # panne de l'incident : un gros bloc qui ne peut plus être flushé bloque tout.
+  # Défauts Tempo : max_block_duration 1h, complete_block_timeout 15m.
+  ingester:
+    max_block_duration: 30m
+    complete_block_timeout: 15m
+
+  # Réception OTLP (gRPC 4317 / HTTP 4318) : Alloy pousse les traces ici.
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: "0.0.0.0:4317"
+        http:
+          endpoint: "0.0.0.0:4318"
+
+  # Clés vérifiées contre `grafana/tempo:2.9.0` (une clé inconnue fait
+  # basculer le parseur sur `overrides.legacyConfig` et échouer au démarrage).
+  overrides:
+    defaults:
+      # PLAFOND D'INGESTION — la vraie sécurité contre le disque plein. Agrandir le
+      # volume ne protège de rien si rien ne borne le débit (boucle de retry, app
+      # bavarde). Au-delà, Tempo REFUSE l'excédent (429) au lieu de l'écrire.
+      # Calibrage homelab NON mesuré : relever le pic réel avec
+      #   sum(rate(tempo_distributor_bytes_received_total[5m]))
+      # et poser ~5× ce pic (ex. pic 3 Mo/s → 15 Mo/s).
+      ingestion:
+        rate_limit_bytes: 5000000 # 5 Mo/s
+        burst_size_bytes: 10000000 # 10 Mo de rafale
+        max_traces_per_user: 100000
+      global:
+        # Borne une trace pathologique isolée (boucle de spans) à 10 Mo.
+        max_bytes_per_trace: 10000000
+
+# ServiceMonitor ACTIVÉ : sans scrape, aucune alerte possible sur « Tempo n'arrive
+# plus à flusher » ou « Tempo n'ingère plus » — 2 des 3 règles de
+# alert-rules/tempo-alert-rules.yaml reposent sur ces métriques.
+serviceMonitor:
+  enabled: true

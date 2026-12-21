@@ -1,0 +1,22 @@
+# Post-renderer Helm pour n8n : le chart community-charts/n8n n'expose PAS
+# priorityClassName (seul runtimeClassName existe). On l'injecte APRÈS le rendu
+# Helm, via Kustomize, sans quitter le flow `helm upgrade`. cf. ../README.md.
+#
+# `all.yaml` = manifests rendus par Helm, écrits à la volée par kustomize.sh
+# (stdin) puis supprimés. Transient → gitignoré.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - all.yaml
+patches:
+  # Strategic-merge : la cible est déduite du kind+name du patch. Si le Deployment
+  # rendu ne s'appelle pas `n8n`, kustomize ÉCHOUE (pas de no-op silencieux).
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: n8n
+      spec:
+        template:
+          spec:
+            priorityClassName: systems-important

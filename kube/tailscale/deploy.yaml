@@ -1,0 +1,20 @@
+# Déploiement CI de la brique (kube/deploy/README.md) : appliqué au merge sur main par kube-deploy.yml.
+# L'operator (chart) est en mode LOCAL : la CI passe elle-même par son API server proxy, un upgrade la couperait
+# en plein run. Depuis le PC admin : DEPLOY_ALL=1 kube/deploy/deploy.sh apply tailscale (runbook UPGRADE.md).
+# La policy tailnet reste poussée depuis le PC par acl.sh. rbac-tailnet-readers.yaml n'est pas listé (jamais documenté comme appliqué).
+# ⚠️ hostname / tags d'un proxy ne sont lus qu'à sa création (lesson.md #10) : un changement de ces annotations
+#    demande toujours le delete + apply manuel du README.
+mode: auto
+manifests:
+  - namespace.yaml
+  - rbac-tailnet-users.yaml
+  - ingress-dashboards.yaml
+  - expose-tcp.yaml
+helm:
+  - release: tailscale-operator
+    namespace: tailscale
+    chart: tailscale/tailscale-operator
+    repo: https://pkgs.tailscale.com/helmcharts
+    version: 1.102.4
+    values: [tailscale-operator-values.yaml]
+    mode: local

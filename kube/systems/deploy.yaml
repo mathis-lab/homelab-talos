@@ -1,0 +1,26 @@
+# Déploiement CI des petites apps (kube/deploy/README.md) : au merge sur main par kube-deploy.yml, si un fichier
+# non .md de kube/systems/ change. Toute la racine kustomize est réappliquée (diff vide = rien ne bouge).
+# À la main, une app : kube/systems/deploy.sh apply <app> (wrapper, KUSTOMIZE_DIR=kube/systems/<app>).
+# Charts hors CI : n8n (post-renderer), openhands (chart dans un repo git) : README des apps.
+mode: auto
+helm:
+  - release: community-operator
+    namespace: mongodb
+    chart: mongodb/community-operator
+    repo: https://mongodb.github.io/helm-charts
+    version: 0.13.0
+    values: [mongodb/community-operator-values.yaml]
+  - release: nvidia-device-plugin
+    namespace: kube-system
+    chart: nvdp/nvidia-device-plugin
+    repo: https://nvidia.github.io/k8s-device-plugin
+    version: 0.20.1
+    values: [ollama/nvidia-device-plugin-values.yaml]
+kustomize: .
+images:
+  - app: devbox
+    context: kube/systems/devbox/image
+  - app: opencode
+    context: kube/systems/opencode/image
+  - app: status
+    context: kube/systems/status/app

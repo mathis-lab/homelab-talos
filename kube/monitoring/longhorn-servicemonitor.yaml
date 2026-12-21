@@ -1,0 +1,23 @@
+# Expose les métriques Longhorn à Prometheus (pour le dashboard Grafana Longhorn).
+# Longhorn expose /metrics sur le service longhorn-backend (port "manager", 9500).
+# Prometheus (kube-prometheus-stack) découvre ce ServiceMonitor partout
+# (serviceMonitorSelectorNilUsesHelmValues: false dans les values kps).
+#
+# Prérequis : Longhorn installé (ns longhorn-system) + CRDs Prometheus operator.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: longhorn
+  namespace: longhorn-system
+  labels:
+    app: longhorn
+spec:
+  selector:
+    matchLabels:
+      app: longhorn-manager
+  namespaceSelector:
+    matchNames:
+      - longhorn-system
+  endpoints:
+    - port: manager
+      interval: 30s

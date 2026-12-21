@@ -1,0 +1,14 @@
+# Déploiement CI de la brique (kube/deploy/README.md) : appliqué au merge sur main par kube-deploy.yml.
+# Prérequis du chart (avant lui) : ns, CNP, Postgres CNPG ; Secrets à la main (README).
+mode: auto
+pre:
+  - namespace.yaml
+  - networkpolicy.yaml
+  - postgres.yaml
+helm:
+  - release: langfuse
+    namespace: langfuse
+    chart: langfuse/langfuse
+    repo: https://langfuse.github.io/langfuse-k8s
+    version: 2.1.5
+    values: [values.yaml]

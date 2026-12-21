@@ -1,0 +1,9 @@
+# Prérequis GPU pour Ollama sur Talos.
+# Les drivers viennent des extensions système (nonfree-kmod-nvidia + toolkit),
+# pas du GPU Operator. Ce manifeste ne fait que la RuntimeClass ; le device
+# plugin s'installe via Helm (nvidia-device-plugin-values.yaml + README).
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: nvidia
+handler: nvidia

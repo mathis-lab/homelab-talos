@@ -1,0 +1,8 @@
+# Manifests réappliqués par la CI kube-deploy à chaque merge (kube/mcp/deploy.sh). Hors liste, appliqués par un
+# admin : RBAC cluster-wide, Secrets, et la création du Namespace (la CI ne fait que le patcher).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - networkpolicy.yaml
+  - kubernetes-mcp-server.yaml

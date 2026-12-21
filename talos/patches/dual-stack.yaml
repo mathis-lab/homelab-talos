@@ -1,0 +1,26 @@
+# Cluster dual-stack IPv4 + IPv6.
+#
+# But : rendre l'expo publique (Gateway Cilium en hostNetwork) joignable en IPv6.
+# L'Envoy du Gateway n'écoute sur `::` que si Cilium a `ipv6.enabled`, et Cilium
+# (IPAM kubernetes) exige alors un podCIDR IPv6 sur chaque node → cluster dual-stack.
+# Procédure de bascule d'un cluster existant : talos/README.md § Dual-stack IPv6.
+#
+# ⚠️ podSubnets / serviceSubnets : listes REMPLACÉES (pas fusionnées) par le patch,
+# d'où la redéclaration des plages IPv4 par défaut de Talos (inchangées).
+cluster:
+  network:
+    podSubnets:
+      - 10.244.0.0/16
+      # ULA privée : les pods sortent en IPv6 masqueradés derrière l'IPv6 du node.
+      # /56 → un /64 par node (mask par défaut du controller-manager).
+      - fd00:10:244::/56
+    serviceSubnets:
+      - 10.96.0.0/12
+      - fd00:10:96::/112
+machine:
+  kubelet:
+    nodeIP:
+      # InternalIP du node = IPv4 du LAN uniquement. L'IPv6 globale vient du SLAAC
+      # de la box : son préfixe peut changer (FAI), elle ne doit pas servir d'IP de node.
+      validSubnets:
+        - 192.168.1.0/24

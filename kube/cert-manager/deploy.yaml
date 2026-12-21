@@ -1,0 +1,11 @@
+# Déploiement CI de la brique (kube/deploy/README.md) : appliqué au merge sur main par kube-deploy.yml.
+mode: auto
+helm:
+  - release: cert-manager
+    namespace: cert-manager
+    chart: jetstack/cert-manager
+    repo: https://charts.jetstack.io
+    version: v1.21.2
+    values: [cert-manager-values.yaml]
+manifests:
+  - clusterissuer.yaml

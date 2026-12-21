@@ -1,0 +1,51 @@
+# sshd de la devbox — accès par CLÉ uniquement, un seul user (`dev`).
+# Le contrôle d'accès RÉSEAU est fait en amont par le tailnet (grant tcp:22 →
+# tag:k8s-devbox, admins only) ; ce fichier est la seconde barrière.
+
+Port 22
+AddressFamily inet
+
+# Clés d'hôte sur le PVC (générées au 1er démarrage par l'entrypoint) : sinon
+# régénérées à chaque reschedule → « REMOTE HOST IDENTIFICATION HAS CHANGED » et VS
+# Code Remote-SSH refuse de se connecter. Même chemin que l'ancienne devbox
+# code-server → les clés existantes sont reprises telles quelles.
+HostKey /home/dev/.ssh/host_keys/ssh_host_ed25519_key
+HostKey /home/dev/.ssh/host_keys/ssh_host_rsa_key
+
+# Authentification : clés publiques SEULEMENT.
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+PermitRootLogin no
+AllowUsers dev
+
+# authorized_keys monté en LECTURE SEULE depuis le Secret `devbox-ssh` (et PAS
+# ~/.ssh/authorized_keys, sur le PVC donc modifiable depuis la devbox elle-même).
+# Ajouter/retirer une clé = mettre à jour le Secret.
+AuthorizedKeysFile /etc/devbox/authorized_keys
+
+UsePAM yes
+X11Forwarding no
+PrintMotd no
+AcceptEnv LANG LC_* COLORTERM TERM_PROGRAM
+
+# Forwarding LOCAL (VS Code Remote-SSH, `ssh -L 3000:localhost:3000`) + agent SSH :
+# `ssh -A` permet `git push` vers GitHub avec la clé du PC, sans jamais stocker de clé
+# privée dans la devbox.
+AllowTcpForwarding local
+AllowAgentForwarding yes
+# Pas de tunnel L3 ni de forward exposé : la devbox ne doit pas devenir un relais
+# réseau vers le cluster.
+PermitTunnel no
+GatewayPorts no
+
+# Sessions longues (builds, Claude Code) : garde la connexion vivante à travers le
+# proxy Tailscale et détecte les clients morts.
+ClientAliveInterval 30
+ClientAliveCountMax 6
+
+# Requis par VS Code Remote-SSH et scp/rsync.
+Subsystem sftp /usr/lib/openssh/sftp-server
+
+LogLevel INFO

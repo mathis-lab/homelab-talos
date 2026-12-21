@@ -1,0 +1,26 @@
+# Vérifie que chaque kustomization du dépôt se construit (manifests valides).
+name: validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  kustomize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: kubectl kustomize sur chaque brique
+        run: |
+          set -euo pipefail
+          # postrender n8n : rendu helm transitoire, hors git.
+          find kube -name kustomization.yaml -not -path 'kube/systems/n8n/postrender/*' \
+            -printf '%h\n' | sort | while read -r dir; do
+            echo "::group::$dir"
+            kubectl kustomize "$dir" > /dev/null
+            echo "::endgroup::"
+          done

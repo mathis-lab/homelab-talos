@@ -1,0 +1,81 @@
+# n8n (community-charts/n8n, --version 1.24.43 → n8n 2.41.6), ns n8n.
+# Adapté au homelab :
+# expo tailnet (Ingress Tailscale) au lieu du Gateway public, SC `longhorn`,
+# priorityClass `systems-important` (post-renderer, cf. postrender/). cf. README.
+
+main:
+  persistence:
+    enabled: true
+    size: 10Gi
+    # SC par défaut du cluster (kube/longhorn, replicaCount 1 en mono-node). Explicite ici.
+    storageClass: longhorn
+  # URL de l'éditeur = Ingress Tailscale (kube/tailscale/ingress-dashboards.yaml).
+  editorBaseUrl: 'https://n8n.tailnet-xxxx.ts.net'
+
+  # n8n est derrière le proxy de l'Ingress Tailscale qui pose X-Forwarded-For.
+  # Sans ça, le `trust proxy` d'Express reste false → le rate-limiter n8n keye tout
+  # sur l'IP du proxy et throw ERR_ERL_UNEXPECTED_X_FORWARDED_FOR en boucle.
+  # 1 = un seul hop de proxy devant n8n. `extraEnvVars` = map PLATE clé:valeur.
+  extraEnvVars:
+    N8N_PROXY_HOPS: '1'
+    # Serveur MCP d'instance (/mcp-server/http), piloté par le code et non par l'UI (verrouillée).
+    # Relayé par mcp-gateway.yaml (cf. README « Connecteur Claude »).
+    # Seuls les workflows marqués « Available in MCP » sont exécutables par les clients.
+    N8N_MCP_MANAGED_BY_ENV: 'true'
+    N8N_MCP_ACCESS_ENABLED: 'true'
+    # URL publique des webhooks. Remplace WEBHOOK_URL (déprécié) que posait `webhook.url`.
+    N8N_WEBHOOK_URL: 'https://n8n.tailnet-xxxx.ts.net'
+    # Défaut futur (false) posé dès maintenant : pas de package communautaire non vérifié.
+    N8N_UNVERIFIED_PACKAGES_ENABLED: 'false'
+    # Défauts futurs du node Compression, posés explicitement (anti zip-bomb) : 256 MiB, 1000 entrées.
+    N8N_COMPRESSION_NODE_MAX_DECOMPRESSED_SIZE_BYTES: '268435456'
+    N8N_COMPRESSION_NODE_MAX_ZIP_ENTRIES: '1000'
+
+  # SQLite + PVC RWO → 1 seul pod. Requests modestes, limite mémoire large
+  # (les workflows chargent leurs données en RAM).
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+# n8n n'a aucun besoin de l'API Kubernetes : pas de jeton monté (la CNP coupe déjà
+# le kube-apiserver, ceinture + bretelles).
+serviceAccount:
+  automount: false
+
+# URL des webhooks : N8N_WEBHOOK_URL dans main.extraEnvVars. `webhook.url` reste vide, sinon le
+# chart pose WEBHOOK_URL (déprécié). Tailnet uniquement : un webhook appelé par un SaaS externe ne
+# passera PAS (cf. README « Webhooks publics »).
+webhook:
+  url: ''
+
+# Task runners en mode EXTERNE (le mode interne est déprécié) : sidecar n8nio/runners (même tag que
+# n8n, appVersion du chart) dans le pod, joint en 127.0.0.1:5679. Jeton runner ↔ broker : Secret
+# n8n-task-runners-secret généré par le chart. Le sidecar embarque Python : nodes Code en Python.
+taskRunners:
+  mode: external
+
+nodes:
+  python:
+    # Code Python dans le node Code (stdlib seulement, aucun module tiers autorisé).
+    enabled: true
+
+# Données binaires sur le PVC (~/.n8n/binaryData) au lieu de la RAM (mode `default`, déprécié).
+# Pas d'`availableModes` : N8N_AVAILABLE_BINARY_DATA_MODES est lui aussi déprécié en 2.41.
+binaryData:
+  mode: filesystem
+
+# Recreate, PAS RollingUpdate (défaut du chart) : SQLite sur un PVC RWO ne supporte pas deux n8n en
+# même temps. En RollingUpdate, le nouveau pod démarrait sur la base pendant que l'ancien tournait
+# encore (« Last session crashed », risque de corruption). Coût : ~1 min de coupure par déploiement.
+strategy:
+  type: Recreate
+  rollingUpdate: null
+
+timezone: Europe/Paris
+
+# Clé de chiffrement des credentials n8n : Secret K8s (clé N8N_ENCRYPTION_KEY) créé
+# une fois à la main — cf. README « Secrets ». Aucun secret dans ce fichier.
+existingEncryptionKeySecret: 'n8n-encryption-key'

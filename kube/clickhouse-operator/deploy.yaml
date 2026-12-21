@@ -1,0 +1,10 @@
+# Déploiement CI de la brique (kube/deploy/README.md) : appliqué au merge sur main par kube-deploy.yml.
+mode: auto
+pre:
+  - namespace.yaml
+helm:
+  - release: clickhouse-operator
+    namespace: clickhouse-operator
+    chart: oci://ghcr.io/clickhouse/clickhouse-operator-helm
+    version: 0.0.8
+    values: [values.yaml]

@@ -1,0 +1,7 @@
+# Namespace Jellyfin (serveur multimédia, lu par la télé Samsung sur le LAN).
+# PSA baseline (défaut du cluster) : pas de hostPath ni de privilège, le GPU passe
+# par la RuntimeClass nvidia + le device plugin (time-slicing, cf. ../systems/ollama).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: jellyfin

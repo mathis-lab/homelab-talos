@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# Claude Remote Control supervisé : `claude remote-control` tourne dans une session
+# tmux détachée (`rc`), indépendante de toute session SSH, et est relancé s'il s'arrête.
+#
+# Lancé au boot par l'entrypoint (en tant que `dev`), et en filet de sécurité à chaque
+# login SSH par /etc/profile.d/devbox.sh. Idempotent : ne fait rien si `rc` existe déjà.
+#
+#   devbox-rc            démarre si besoin
+#   devbox-rc status     état + derniers (re)démarrages
+#   devbox-rc restart    tue la session tmux et relance
+#   devbox-rc login      état du login claude.ai (connecté ? expiration ?)
+#   devbox-rc logs       suit les arrêts + avertissements/erreurs de RC (lancé au boot
+#                        par l'entrypoint vers les logs du pod → `kubectl logs`, Loki)
+#   tmux a -t rc         voir la console (Ctrl-b d pour détacher)
+#
+# Dossier de travail : $CLAUDE_RC_DIR (ConfigMap devbox-env), défaut ~/workspace.
+# PAS le HOME : Claude Code n'y mémorise jamais la confiance (« Trust /home/dev? »
+# re-demandé à chaque lancement) → RC resterait bloqué sur la question au boot.
+#
+# Sessions lancées en mode `auto` (pas de prompt, classifieur actif) : flag explicite,
+# en plus du `defaultMode` écrit par l'entrypoint (modifiable ensuite depuis l'app).
+set -euo pipefail
+
+SESSION=rc
+RC_DIR="${CLAUDE_RC_DIR:-$HOME/workspace}"
+LOG="$HOME/.claude/rc-restarts.log"
+# Log debug de RC (serveur + sessions qu'il lance), sur le PVC. Sans lui, une session
+# restée muette (invite de permission, erreur API…) ne laisse aucune trace lisible hors
+# du pod : `pods_exec` est fermé exprès sur le connecteur kube.
+DEBUG_LOG="$HOME/.claude/rc-debug.log"
+DEBUG_LOG_MAX=$((100 * 1024 * 1024))   # 100 Mo, puis copie en .1 et remise à zéro
+# Login claude.ai (`claude auth login`, à la main : il faut un navigateur). Il a une date
+# limite (`refreshTokenExpiresAt`) : passée, le renouvellement échoue (400), Claude Code
+# vide les tokens, et RC reste « Ready » sur claude.ai sans pouvoir lancer une seule
+# session (`oauth_login_expired`). D'où : avertissement avant, arrêt de RC après.
+CREDS="$HOME/.claude/.credentials.json"
+LOGIN_WARN_DAYS=5           # avertir (logs du pod) quand l'expiration est plus proche
+LOGIN_WARNED="$HOME/.claude/rc-login-warned"   # date du dernier avertissement (1/jour)
+
+# Garde le log debug sous DEBUG_LOG_MAX (copie en .1 puis troncature : `claude` garde
+# son fichier ouvert, un `mv` le laisserait écrire dans le .1).
+rotate_debug_log() {
+    if [ -f "$DEBUG_LOG" ] && [ "$(stat -c %s "$DEBUG_LOG")" -gt "$DEBUG_LOG_MAX" ]; then
+        cp "$DEBUG_LOG" "$DEBUG_LOG.1"
+        : > "$DEBUG_LOG"
+    fi
+}
+
+# Connecté à claude.ai ? (source de vérité : la CLI, pas le fichier)
+logged_in() {
+    claude auth status 2>/dev/null | jq -e '.loggedIn == true' >/dev/null
+}
+
+# Expiration du login, en secondes epoch (vide si inconnue).
+login_expiry() {
+    [ -r "$CREDS" ] || return 0
+    jq -r '(.claudeAiOauth.refreshTokenExpiresAt // 0) / 1000 | floor | select(. > 0)' \
+        "$CREDS" 2>/dev/null || true
+}
+
+login_report() {
+    local exp
+    if logged_in; then
+        exp="$(login_expiry)"
+        if [ -n "$exp" ]; then
+            echo "login claude.ai : connecté, expire le $(date -d "@$exp" -Is)" \
+                "(dans $(( (exp - $(date +%s)) / 86400 )) j) → claude auth login avant"
+        else
+            echo "login claude.ai : connecté (expiration inconnue)"
+        fi
+    else
+        echo "login claude.ai : PAS CONNECTÉ → claude auth login (README devbox § Secrets)"
+    fi
+}
+
+# Bloque tant que le login manque, avant de (re)lancer RC : sans token, RC s'affiche
+# « Ready » mais chaque session échoue. Une seule ligne dans $LOG (→ logs du pod).
+wait_login() {
+    logged_in && return 0
+    echo "$(date -Is) PAS CONNECTÉ à claude.ai : RC en attente de claude auth login" >> "$LOG"
+    echo "[rc] pas connecté à claude.ai : lancer claude auth login (RC démarre ensuite)"
+    until logged_in; do sleep 30; done
+    echo "$(date -Is) login claude.ai retrouvé" >> "$LOG"
+}
+
+# Lancé toutes les 5 min par `devbox-rc logs`. Login perdu alors que RC tourne → on
+# l'arrête (la boucle tmux attend alors le login) ; expiration proche → un
+# avertissement par jour dans $LOG.
+check_login() {
+    local exp now today
+    if ! logged_in; then
+        if pgrep -u "$(id -u)" -f '^claude remote-control' >/dev/null; then
+            echo "$(date -Is) login claude.ai perdu (expiré ?) : RC arrêté → claude auth login" >> "$LOG"
+            pkill -u "$(id -u)" -f '^claude remote-control' || true
+        fi
+        return 0
+    fi
+    exp="$(login_expiry)"
+    [ -n "$exp" ] || return 0
+    now="$(date +%s)"
+    today="$(date +%F)"
+    if [ $(( exp - now )) -lt $(( LOGIN_WARN_DAYS * 86400 )) ] \
+        && [ "$(cat "$LOGIN_WARNED" 2>/dev/null)" != "$today" ]; then
+        echo "$(date -Is) ATTENTION login claude.ai expire le $(date -d "@$exp" -Is) → claude auth login" >> "$LOG"
+        echo "$today" > "$LOGIN_WARNED"
+    fi
+}
+
+start() {
+    if tmux has-session -t "$SESSION" 2>/dev/null; then
+        return 0
+    fi
+    mkdir -p "$RC_DIR" "$(dirname "$LOG")"
+    # Boucle de supervision : chaque arrêt est horodaté avec son code de sortie dans
+    # $LOG (diagnostic des crashs). Pause de 10 s pour ne pas boucler à vide si
+    # `claude` sort immédiatement (pas connecté, réseau coupé…).
+    # trap INT : un Ctrl-C dans la console tmux tue RC (relancé 10 s après) mais pas
+    # la boucle — sinon la session tmux disparaît avec lui (Ctrl-b d pour détacher).
+    tmux new-session -d -s "$SESSION" -c "$RC_DIR" bash -lc "
+        trap 'echo \"[rc] Ctrl-C : relance dans 10 s (Ctrl-b d pour détacher)\"' INT
+        while true; do
+            devbox-rc wait-login
+            echo \"\$(date -Is) start (\$(claude --version 2>/dev/null))\" >> '$LOG'
+            claude remote-control --permission-mode auto --debug-file '$DEBUG_LOG'
+            echo \"\$(date -Is) exit code=\$?\" >> '$LOG'
+            sleep 10
+        done"
+}
+
+case "${1:-start}" in
+    start) start ;;
+    wait-login) wait_login ;;
+    login) login_report ;;
+    restart)
+        tmux kill-session -t "$SESSION" 2>/dev/null || true
+        start
+        ;;
+    status)
+        if tmux has-session -t "$SESSION" 2>/dev/null; then
+            echo "rc : actif (tmux a -t $SESSION) — dossier $RC_DIR"
+            echo "--- console (fin) ---"
+            tmux capture-pane -p -t "$SESSION" | grep -v '^[[:space:]]*$' | tail -n 15 || true
+        else
+            echo "rc : arrêté (devbox-rc pour le lancer)"
+        fi
+        login_report
+        echo "--- (re)démarrages ---"
+        if [ -f "$LOG" ]; then tail -n 5 "$LOG"; fi
+        echo "--- avertissements / erreurs ($DEBUG_LOG) ---"
+        if [ -f "$DEBUG_LOG" ]; then grep -E '\[(WARN|ERROR)\]' "$DEBUG_LOG" | tail -n 10 || true; fi
+        ;;
+    logs)
+        # Flux vers stdout, au fil de l'eau : arrêts/redémarrages + lignes WARN/ERROR du
+        # log debug (le DEBUG reste sur le PVC : volumineux, et peut citer des commandes).
+        # L'entrypoint le lance en fond, sortie → stderr du pod (`kubectl logs`, Loki).
+        mkdir -p "$(dirname "$LOG")"
+        touch "$LOG" "$DEBUG_LOG"
+        check_login
+        ( while sleep 300; do rotate_debug_log; check_login; done ) &
+        tail -n0 -F "$LOG" 2>/dev/null | sed -u 's/^/[rc] /' &
+        tail -n0 -F "$DEBUG_LOG" 2>/dev/null \
+            | grep --line-buffered -E '\[(WARN|ERROR)\]' | sed -u 's/^/[rc] /'
+        ;;
+    *) echo "usage : devbox-rc [start|restart|status|login|logs]" >&2; exit 2 ;;
+esac

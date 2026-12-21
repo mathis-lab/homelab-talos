@@ -1,0 +1,14 @@
+# Modules NVIDIA + label requis par le device plugin (>= v0.15) sur Talos.
+# Sans NFD, le chart nvidia-device-plugin ne schedule pas sans ce label :
+# https://github.com/siderolabs/talos/issues/12103
+machine:
+  kernel:
+    modules:
+      - name: nvidia
+      - name: nvidia_uvm
+      - name: nvidia_drm
+      - name: nvidia_modeset
+  nodeLabels:
+    nvidia.com/gpu.present: "true"
+  sysctls:
+    net.core.bpf_jit_harden: "1"

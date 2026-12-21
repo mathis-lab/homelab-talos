@@ -1,0 +1,47 @@
+# Chaîne MCP : Gateway → Pomerium (../mcp-auth) → mcp-dns → API OVH (eu.api.ovh.com).
+# Entrée : Pomerium seul (sondes en exec, pas d'entrée `host`). Sortie : DNS + eu.api.ovh.com:443, par nom
+# (toFQDNs : le proxy DNS de Cilium n'autorise que les IP résolues pour ce nom). Ni le reste d'internet, ni le
+# LAN, ni le kube-apiserver, ni les autres pods.
+# Diagnostic : kubectl -n kube-system exec ds/cilium -- hubble observe --namespace mcp-dns --verdict DROPPED --last 50
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: mcp-dns
+  namespace: mcp-dns
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: mcp-dns
+      app.kubernetes.io/instance: mcp-dns
+  ingress:
+    # Pomerium partagé des connecteurs Claude (../mcp-auth).
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: mcp-auth
+            app.kubernetes.io/name: pomerium
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+  egress:
+    # DNS, inspecté par le proxy DNS de Cilium (requis par toFQDNs ci-dessous).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              - matchPattern: "*"
+    # API OVH Europe (OVH_ENDPOINT=ovh-eu). Changer d'endpoint = changer ce nom.
+    - toFQDNs:
+        - matchName: eu.api.ovh.com
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP

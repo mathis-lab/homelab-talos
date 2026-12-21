@@ -1,0 +1,48 @@
+# Staging dump/restore — volume Longhorn + pod « copier-coller » pour kubectl cp.
+#
+# Usage (cf. README) :
+#   1. kubectl apply -f kube/systems/mongodb/restore-staging.yaml
+#   2. kubectl cp … mongodb/mongo-restore-staging:/staging/
+#   3. kubectl -n mongodb delete pod mongo-restore-staging   # libère le PVC RWO
+#   4. kubectl apply -f kube/systems/mongodb/restore-job.yaml
+#
+# ⚠️ Adapter spec.resources.requests.storage à la taille du dump (+ marge ~20 %).
+# ⚠️ AccessMode ReadWriteOnce : un seul pod à la fois sur ce PVC (staging OU Job).
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mongo-restore-staging
+  namespace: mongodb
+  labels:
+    app: mongo-restore
+    role: staging
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: longhorn
+  resources:
+    requests:
+      # Taille du dump (décompressé) + marge. Ex. dump 150 Go → mettre 200Gi.
+      storage: 200Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mongo-restore-staging
+  namespace: mongodb
+  labels:
+    app: mongo-restore
+    role: staging
+spec:
+  restartPolicy: Never
+  containers:
+    - name: staging
+      image: busybox:1.37
+      command: ["sleep", "infinity"]
+      volumeMounts:
+        - name: staging
+          mountPath: /staging
+  volumes:
+    - name: staging
+      persistentVolumeClaim:
+        claimName: mongo-restore-staging

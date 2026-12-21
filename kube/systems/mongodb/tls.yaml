@@ -1,0 +1,74 @@
+# TLS MongoDB — CA self-signed dédiée (cert-manager).
+#
+# Pourquoi une CA dédiée et PAS les ClusterIssuer Let's Encrypt du repo :
+#   - les SAN incluent des noms INTERNES (*.mongodb-svc.mongodb.svc.cluster.local)
+#     que Let's Encrypt ne peut pas certifier (challenge HTTP-01 public impossible) ;
+#   - le TLS Mongo sert à l'auth interne du replica set + au split-horizon, pas à
+#     du HTTPS navigateur → une CA privée suffit (le client fournit la CA).
+#
+# Chaîne : SelfSigned Issuer → CA Certificate → CA Issuer → cert serveur (mongodb-tls).
+# L'opérateur lit la CA directement dans mongodb-tls (clé ca.crt) via
+# caCertificateSecretRef — plus de ConfigMap "mongodb-ca" à dériver.
+#
+# Prérequis : cert-manager installé (cf. ../../cert-manager).
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: mongodb-selfsigned
+  namespace: mongodb
+spec:
+  selfSigned: {}
+---
+# Racine de confiance privée (auto-signée).
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: mongodb-ca
+  namespace: mongodb
+spec:
+  isCA: true
+  commonName: mongodb-ca
+  secretName: mongodb-ca-keypair
+  duration: 87600h # 10 ans
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: mongodb-selfsigned
+    kind: Issuer
+---
+# Issuer qui signe avec la CA ci-dessus.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: mongodb-ca-issuer
+  namespace: mongodb
+spec:
+  ca:
+    secretName: mongodb-ca-keypair
+---
+# Certificat SERVEUR présenté par les membres MongoDB.
+# SAN = noms INTERNES + horizon tailscale (split-horizon).
+# ⚠️ Aligner sur replicaSetHorizons (mongodb.yaml) et hostnames Tailscale
+#    (../../tailscale/expose-tcp.yaml).
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: mongodb-server
+  namespace: mongodb
+spec:
+  secretName: mongodb-tls # consommé par spec.security.tls.certificateKeySecretRef
+  duration: 8760h # 1 an
+  issuerRef:
+    name: mongodb-ca-issuer
+    kind: Issuer
+  commonName: "*.mongodb-svc.mongodb.svc.cluster.local"
+  dnsNames:
+    # Interne (replica set + clients in-cluster)
+    - "*.mongodb-svc.mongodb.svc.cluster.local"
+    - "mongodb-svc.mongodb.svc.cluster.local"
+    # Externe — horizon tailscale (expose-tcp.yaml)
+    - "mongodb-0.tailnet-xxxx.ts.net"
+    - "mongodb-1.tailnet-xxxx.ts.net"
+    - "mongodb-2.tailnet-xxxx.ts.net"

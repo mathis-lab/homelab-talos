@@ -1,0 +1,13 @@
+{
+    // Active le formatage automatique à la sauvegarde du fichier
+    "editor.formatOnSave": true,
+  
+    // Configuration spécifique pour les fichiers YAML
+    "[yaml]": {
+      // Choix du formateur par défaut (ici Prettier)
+      "editor.defaultFormatter": "esbenp.prettier-vscode",
+      // Force la taille des tabulations à 2 espaces (la norme en YAML)
+      "editor.tabSize": 2,
+      "editor.insertSpaces": true
+    }
+}

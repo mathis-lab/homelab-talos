@@ -1,0 +1,62 @@
+# Chaîne MCP : Gateway → Pomerium (../mcp-auth) → mcp-grafana → Grafana (ns monitoring), chaque maillon
+# n'acceptant que le précédent. Grafana lui-même reste sur le tailnet, non exposé.
+# Diagnostic : kubectl -n kube-system exec ds/cilium -- hubble observe --namespace mcp-monitoring --verdict DROPPED --last 50
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: mcp-grafana
+  namespace: mcp-monitoring
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: mcp-grafana
+      app.kubernetes.io/instance: mcp-grafana
+  ingress:
+    # Pomerium partagé des connecteurs Claude (../mcp-auth).
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: mcp-auth
+            app.kubernetes.io/name: pomerium
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+    # OpenHands (../systems/openhands), en direct sans Pomerium : son client MCP ne fait pas
+    # l'OAuth des connecteurs. Le serveur étant en lecture seule, l'absence d'auth reste
+    # bornée à ce que voit le compte de service Viewer.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: openhands
+            app.kubernetes.io/instance: openhands
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+    # Sondes du kubelet, sur /healthz seulement (le port MCP n'a pas d'authentification).
+    - fromEntities:
+        - host
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    # Grafana (kube-prometheus-stack, release kps) : c'est lui qui interroge Prometheus, Loki, Alertmanager.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: monitoring
+            app.kubernetes.io/name: grafana
+            app.kubernetes.io/instance: kps
+      toPorts:
+        - ports:
+            - port: "3000"
+              protocol: TCP

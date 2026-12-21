@@ -1,0 +1,189 @@
+# Gateway partagé du cluster, implémenté par Cilium (host network).
+# Point d'entrée HTTP/80 + HTTPS/443 (SNI par hostname).
+#
+# Expo publique : la demo (kube/systems/app) + les connecteurs Claude MCP derrière Pomerium
+# (kube/mcp-auth : OAuth Google, liste nominative).
+# Expo LAN seule : Jellyfin sur :8096, via son PROPRE Gateway (kube/jellyfin/gateway.yaml) : Cilium fusionne
+# tous les listeners HTTP d'un Gateway dans une seule RouteConfiguration, la redirection HTTPS du :80
+# s'appliquerait au :8096 (lesson.md #48).
+# Devbox, Grafana, Longhorn… : Tailscale Ingress (../tailscale/).
+#
+# TLS : cert-manager via l'annotation cluster-issuer. Voir ../cert-manager.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: cilium-gateway
+  namespace: kube-system
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  gatewayClassName: cilium
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: All
+
+    # Listener de demo (app kube/systems/app). cert-manager émet le cert via
+    # l'annotation cluster-issuer ci-dessus.
+    - name: https-demo
+      protocol: HTTPS
+      port: 443
+      hostname: demo.mathis-garcia.fr
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: demo-homelab-tls
+      allowedRoutes:
+        namespaces:
+          from: All
+
+    # --- Connecteurs Claude (MCP distants, ../mcp-auth) -------------------
+    # Un Pomerium porte l'OAuth : auth.* (retour Google) + un listener par serveur MCP.
+    # Routes acceptées depuis le seul namespace mcp-auth : aucun autre ne peut capter ces hostnames.
+    - name: https-auth
+      protocol: HTTPS
+      port: 443
+      hostname: auth.mathis-garcia.fr
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: auth-homelab-tls
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: mcp-auth
+
+    - name: https-mcp-kube
+      protocol: HTTPS
+      port: 443
+      hostname: mcp-kube.mathis-garcia.fr
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: mcp-kube-homelab-tls
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: mcp-auth
+
+    - name: https-mcp-monitoring
+      protocol: HTTPS
+      port: 443
+      hostname: mcp-monitoring.mathis-garcia.fr
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: mcp-monitoring-homelab-tls
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: mcp-auth
+
+    - name: https-mcp-browser
+      protocol: HTTPS
+      port: 443
+      hostname: mcp-browser.mathis-garcia.fr
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: mcp-browser-homelab-tls
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: mcp-auth
+
+    - name: https-mcp-n8n
+      protocol: HTTPS
+      port: 443
+      hostname: mcp-n8n.mathis-garcia.fr
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: mcp-n8n-homelab-tls
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: mcp-auth
+
+    - name: https-mcp-dns
+      protocol: HTTPS
+      port: 443
+      hostname: mcp-dns.mathis-garcia.fr
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: mcp-dns-homelab-tls
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: mcp-auth
+
+    - name: https-mcp-fuel
+      protocol: HTTPS
+      port: 443
+      hostname: mcp-fuel.mathis-garcia.fr
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: mcp-fuel-homelab-tls
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: mcp-auth
+
+    - name: https-mcp-legidata
+      protocol: HTTPS
+      port: 443
+      hostname: mcp-legidata.mathis-garcia.fr
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: mcp-legidata-homelab-tls
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: mcp-auth
+
+    - name: https-mcp-legidata-sql
+      protocol: HTTPS
+      port: 443
+      hostname: mcp-legidata-sql.mathis-garcia.fr
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: mcp-legidata-sql-homelab-tls
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: mcp-auth

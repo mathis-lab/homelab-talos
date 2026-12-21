@@ -1,0 +1,38 @@
+# Déploiement CI de la brique (kube/deploy/README.md) : appliqué au merge sur main par kube-deploy.yml.
+# CRDs prometheus-operator (bump de kps) : étape manuelle du README, AVANT la PR qui bumpe la version.
+# Pyroscope (optionnel) n'est pas installé : pas listé.
+mode: auto
+helm:
+  - release: kps
+    namespace: monitoring
+    chart: prometheus-community/kube-prometheus-stack
+    repo: https://prometheus-community.github.io/helm-charts
+    version: 92.3.0
+    values: [kube-prometheus-stack-values.yaml]
+  - release: loki
+    namespace: monitoring
+    chart: grafana-community/loki
+    repo: https://grafana-community.github.io/helm-charts
+    version: 18.15.1
+    values: [loki-values.yaml]
+  - release: tempo
+    namespace: monitoring
+    chart: grafana-community/tempo
+    repo: https://grafana-community.github.io/helm-charts
+    version: 2.4.0
+    values: [tempo-values.yaml]
+  - release: alloy
+    namespace: monitoring
+    chart: grafana/alloy
+    repo: https://grafana.github.io/helm-charts
+    version: 1.13.1
+    values: [alloy-values.yaml]
+manifests:
+  - alert-rules
+  - longhorn-servicemonitor.yaml
+  - ntfy-server.yaml
+  - ntfy-alertmanager.yaml
+restart:
+  # Config montée en fichier : relue seulement au démarrage.
+  - monitoring/deployment/ntfy-alertmanager
+  - monitoring/deployment/ntfy

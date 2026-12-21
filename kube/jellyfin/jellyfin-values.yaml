@@ -1,0 +1,69 @@
+# Values du chart officiel jellyfin/jellyfin (https://github.com/jellyfin/jellyfin-helm).
+# Chart épinglé : 3.7.0 (cf. README, --version obligatoire). Clés vérifiées dans le
+# values.yaml et templates/deployment.yaml du chart.
+#
+#   helm upgrade --install jellyfin jellyfin/jellyfin -n jellyfin --version 3.7.0 \
+#     -f kube/jellyfin/jellyfin-values.yaml
+
+# Transcodage matériel NVENC/NVDEC sur la GTX 1660 Super, partagée avec Ollama
+# (time-slicing : 2 nvidia.com/gpu annoncés, cf. ../systems/ollama/README.md).
+runtimeClassName: nvidia
+
+jellyfin:
+  # DLNA/SSDP exige le multicast (hostNetwork) : coupé, la télé se connecte par URL.
+  enableDLNA: false
+  env:
+    # Sans `video`, le runtime NVIDIA ne monte pas libnvidia-encode / nvcuvid :
+    # ffmpeg ne voit alors ni NVENC ni NVDEC.
+    - name: NVIDIA_DRIVER_CAPABILITIES
+      value: compute,video,utility
+    - name: NVIDIA_VISIBLE_DEVICES
+      value: all
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    memory: 4Gi
+    nvidia.com/gpu: 1
+
+# Survie : app de confort, la première à céder sa place (pas de priorityClassName).
+nodeSelector:
+  nvidia.com/gpu.present: "true"
+
+# Un seul pod : la config (SQLite) et le PVC RWO ne se partagent pas.
+deploymentStrategy:
+  type: Recreate
+
+persistence:
+  # Base SQLite, métadonnées, affiches : petit, sur Longhorn (à inclure dans les
+  # futures sauvegardes hors node).
+  config:
+    enabled: true
+    type: pvc
+    storageClass: longhorn
+    accessMode: ReadWriteOnce
+    size: 10Gi
+  # Vidéos : PVC `jellyfin-media` fourni par le drive maison (HDD du node,
+  # UserVolumeConfig Talos + PV local). Lecture seule : Jellyfin ne touche pas aux
+  # fichiers. Cf. README § Prérequis.
+  media:
+    enabled: true
+    type: pvc
+    existingClaim: jellyfin-media
+    readOnly: true
+  # Transcodes et cache d'images : emptyDir (disque système), jamais sur Longhorn.
+  cache:
+    enabled: false
+
+service:
+  type: ClusterIP
+  port: 8096
+
+# L'HTTPRoute vers le listener LAN est versionnée à part (httproute.yaml) : le chart
+# ne sait pas viser un sectionName.
+httpRoute:
+  enabled: false
+ingress:
+  enabled: false

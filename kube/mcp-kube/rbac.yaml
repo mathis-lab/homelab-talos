@@ -1,0 +1,208 @@
+# Droits BORNÉS du serveur MCP kubectl (repli : aujourd'hui surclassés par ./cluster-admin.yaml). C'est CE fichier qui borne ce que Claude peut faire, pas les options du
+# serveur (resources_get / resources_create_or_update atteignent tout ce que le compte a le droit de toucher).
+#
+#   - mcp-kube-read  (ClusterRoleBinding) : lecture cluster-wide, liste blanche get/list/watch ;
+#   - mcp-kube-write (RoleBinding PAR namespace) : écriture des workloads, uniquement dans les namespaces
+#     applicatifs listés en bas. Pas dans les ns PSA `privileged` (monitoring, tailscale, kube-system,
+#     longhorn-system) ni dans `dev` (identifiants de la devbox) : y créer un pod = root sur le node.
+#
+# Volontairement absents partout (cf. README § « Ce qui est bloqué ») :
+#   - secrets : le contenu partirait chez Anthropic avec la conversation ;
+#   - nodes/proxy : un simple GET suffit à lancer un exec dans n'importe quel pod du node ;
+#   - pods/proxy, services/proxy, pods/exec, pods/attach, pods/portforward, serviceaccounts/token ;
+#   - toute écriture RBAC, CRD, Gateway/HTTPRoute (exposition publique), NetworkPolicy, nodes, namespaces.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mcp-kube
+  namespace: mcp-kube
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mcp-kube-read
+rules:
+  - apiGroups: [""]
+    resources:
+      - configmaps
+      - endpoints
+      - events
+      - limitranges
+      - namespaces
+      - nodes
+      - persistentvolumeclaims
+      - persistentvolumes
+      - pods
+      - pods/log
+      - podtemplates
+      - replicationcontrollers
+      - resourcequotas
+      - serviceaccounts
+      - services
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [controllerrevisions, daemonsets, deployments, replicasets, statefulsets]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [cronjobs, jobs]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingressclasses, ingresses, networkpolicies]
+    verbs: [get, list, watch]
+  - apiGroups: [metrics.k8s.io]
+    resources: [nodes, pods]
+    verbs: [get, list]
+  # Groupes sans sous-ressource dangereuse (status / scale au plus) : `*` acceptable.
+  - apiGroups:
+      - acme.cert-manager.io
+      - apiextensions.k8s.io
+      - autoscaling
+      - cert-manager.io
+      - cilium.io
+      - coordination.k8s.io
+      - discovery.k8s.io
+      - events.k8s.io
+      - gateway.networking.k8s.io
+      - longhorn.io
+      - mongodbcommunity.mongodb.com
+      - monitoring.coreos.com
+      - policy
+      - rbac.authorization.k8s.io
+      - scheduling.k8s.io
+      - storage.k8s.io
+      - tailscale.com
+    resources: ["*"]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: mcp-kube-read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mcp-kube-read
+subjects:
+  - kind: ServiceAccount
+    name: mcp-kube
+    namespace: mcp-kube
+---
+# Écriture des workloads. Lié par RoleBinding : n'a d'effet que dans les namespaces ci-dessous.
+# ⚠️ Écrire un pod/Deployment permet de monter un Secret du namespace et de le relire dans les logs :
+# dans ces namespaces, « pas de Secret » protège d'une lecture accidentelle, pas d'une exfiltration voulue.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mcp-kube-write
+rules:
+  - apiGroups: [""]
+    resources: [configmaps, persistentvolumeclaims, pods, services]
+    verbs: [create, update, patch, delete, deletecollection]
+  - apiGroups: [""]
+    resources: [pods/eviction]
+    verbs: [create]
+  - apiGroups: [apps]
+    resources: [daemonsets, deployments, replicasets, statefulsets]
+    verbs: [create, update, patch, delete, deletecollection]
+  - apiGroups: [apps]
+    resources: [deployments/scale, statefulsets/scale]
+    verbs: [get, update, patch]
+  - apiGroups: [batch]
+    resources: [cronjobs, jobs]
+    verbs: [create, update, patch, delete, deletecollection]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [create, update, patch, delete]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [create, update, patch, delete]
+  - apiGroups: [monitoring.coreos.com]
+    resources: [servicemonitors, podmonitors, prometheusrules]
+    verbs: [create, update, patch, delete]
+  - apiGroups: [mongodbcommunity.mongodb.com]
+    resources: [mongodbcommunity]
+    verbs: [update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mcp-kube-write
+  namespace: demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mcp-kube-write
+subjects:
+  - kind: ServiceAccount
+    name: mcp-kube
+    namespace: mcp-kube
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mcp-kube-write
+  namespace: mongodb
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mcp-kube-write
+subjects:
+  - kind: ServiceAccount
+    name: mcp-kube
+    namespace: mcp-kube
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mcp-kube-write
+  namespace: redis
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mcp-kube-write
+subjects:
+  - kind: ServiceAccount
+    name: mcp-kube
+    namespace: mcp-kube
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mcp-kube-write
+  namespace: ollama
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mcp-kube-write
+subjects:
+  - kind: ServiceAccount
+    name: mcp-kube
+    namespace: mcp-kube
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mcp-kube-write
+  namespace: openhands
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mcp-kube-write
+subjects:
+  - kind: ServiceAccount
+    name: mcp-kube
+    namespace: mcp-kube
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mcp-kube-write
+  namespace: homepage
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mcp-kube-write
+subjects:
+  - kind: ServiceAccount
+    name: mcp-kube
+    namespace: mcp-kube

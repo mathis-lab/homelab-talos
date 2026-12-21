@@ -1,0 +1,58 @@
+# auth.mathis-garcia.fr (retour Google) et chaque mcp-<nom>.mathis-garcia.fr → Pomerium.
+# Épinglée sur un listener HTTPS par hostname du Gateway (../gateway/gateway.yaml), qui n'accepte que les
+# routes du namespace mcp-auth : aucun autre namespace ne peut capter ces hostnames.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: pomerium
+  namespace: mcp-auth
+spec:
+  parentRefs:
+    - name: cilium-gateway
+      namespace: kube-system
+      sectionName: https-auth
+    - name: cilium-gateway
+      namespace: kube-system
+      sectionName: https-mcp-kube
+    - name: cilium-gateway
+      namespace: kube-system
+      sectionName: https-mcp-monitoring
+    - name: cilium-gateway
+      namespace: kube-system
+      sectionName: https-mcp-browser
+    - name: cilium-gateway
+      namespace: kube-system
+      sectionName: https-mcp-n8n
+    - name: cilium-gateway
+      namespace: kube-system
+      sectionName: https-mcp-dns
+    - name: cilium-gateway
+      namespace: kube-system
+      sectionName: https-mcp-fuel
+    - name: cilium-gateway
+      namespace: kube-system
+      sectionName: https-mcp-legidata
+    - name: cilium-gateway
+      namespace: kube-system
+      sectionName: https-mcp-legidata-sql
+  hostnames:
+    - auth.mathis-garcia.fr
+    - mcp-kube.mathis-garcia.fr
+    - mcp-monitoring.mathis-garcia.fr
+    - mcp-browser.mathis-garcia.fr
+    - mcp-n8n.mathis-garcia.fr
+    - mcp-dns.mathis-garcia.fr
+    - mcp-fuel.mathis-garcia.fr
+    - mcp-legidata.mathis-garcia.fr
+    - mcp-legidata-sql.mathis-garcia.fr
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: pomerium
+          port: 80
+      # Réponses MCP en flux (streamable HTTP) et requêtes longues : pas de coupure à 15 s.
+      timeouts:
+        request: 0s

@@ -1,0 +1,60 @@
+# cert-manager values pour cluster Talos (homelab)
+# Émission/renouvellement automatique des certificats TLS (Let's Encrypt),
+# intégré à Gateway API (Cilium).
+# Cluster mono-node aujourd'hui, prêt à passer à 3 nodes.
+
+# Installe les CRDs cert-manager avec le chart (simple pour un homelab).
+crds:
+  enabled: true
+
+# Active l'intégration Gateway API : cert-manager peut alors provisionner les
+# certs des listeners HTTPS d'un Gateway (annotation cert-manager.io/cluster-issuer)
+# et résoudre les challenges ACME HTTP-01 via des HTTPRoute temporaires.
+config:
+  apiVersion: controller.config.cert-manager.io/v1alpha1
+  kind: ControllerConfiguration
+  # cert-manager ≥ 1.21 : `enableGatewayAPI` est déprécié au profit de
+  # `gatewayAPI.enabled` (l'ancien champ marche encore, mais on migre).
+  gatewayAPI:
+    enabled: true
+
+# Mono-node : 1 réplica par composant (sinon Pending à cause de l'anti-affinité).
+# Passer à 2 + PodDisruptionBudget une fois à 3 nodes pour la HA (voir README).
+#
+# resources : le chart cert-manager ne met AUCUN request par défaut -> les pods
+# sont "BestEffort" et donc les premiers évincés sous pression mémoire. On pose
+# des requests modestes (réservation garantie + bonne priorité d'éviction) et un
+# limit mémoire de garde-fou. Pas de limit CPU (évite le throttling inutile).
+# Valeurs calées sur l'usage réel observé (~80 MiB tout le ns) avec de la marge.
+replicaCount: 1
+resources:
+  requests:
+    cpu: 10m
+    memory: 64Mi
+  limits:
+    memory: 128Mi
+webhook:
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 64Mi
+cainjector:
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
+
+# Expose les métriques cert-manager à Prometheus (ServiceMonitor) pour le
+# dashboard Grafana cert-manager. Nécessite les CRDs Prometheus operator
+# (fournies par kube-prometheus-stack) -> installer le monitoring AVANT, ou
+# (ré)appliquer ce values après.
+prometheus:
+  enabled: true
+  servicemonitor:
+    enabled: true

@@ -1,0 +1,30 @@
+# HDD de données de node-01 : Seagate BarraCuda 8 To (ST8000DM004, serial ZR169LGN,
+# WWN naa.5000c500ea8fb770, SATA 1).
+#
+# User volume Talos « hdd » : une partition xfs sur TOUT le disque, montée sur
+# /var/mnt/hdd (label de partition u-hdd). Talos propage seul les user volumes dans le
+# conteneur kubelet : pas d'extraMount (la propagation rshared n'est utile qu'à Longhorn).
+# Consommé par des PV `local` (kube/hdd/) : drive perso + médias Jellyfin.
+#
+# ⚠️ Disque SMR : bon pour des fichiers et des vidéos, lent en écritures aléatoires
+# soutenues. Jamais en disque Longhorn ni pour une base de données.
+#
+# Talos ne provisionne que de l'espace LIBRE : un disque déjà partitionné doit d'abord
+# être wipé (talosctl wipe disk, irréversible) — cf. talos/README.md § HDD de données.
+#
+# Ajouté au gen config via --config-patch-control-plane (comme node-01.yaml).
+apiVersion: v1alpha1
+kind: UserVolumeConfig
+name: hdd
+provisioning:
+  diskSelector:
+    # Le WWN, pas /dev/sdX : les sd* sont aussi utilisés par les volumes iSCSI Longhorn
+    # et leur nom change à chaque boot. Pas `disk.serial` : Talos le laisse VIDE pour ce
+    # disque (le serial ZR169LGN n'apparaît que dans /dev/disk/by-id/ata-ST8000DM004-2U9188_ZR169LGN).
+    # Contrôle : talosctl -n 192.168.1.26 get disk sdX -o yaml | grep wwid
+    match: disk.wwid == "naa.5000c500ea8fb770" && !system_disk
+  # 8 To constructeur ≈ 7,27 TiB : minSize garde-fou (refuse un disque plus petit),
+  # pas de maxSize → toute la place.
+  minSize: 7TB
+filesystem:
+  type: xfs

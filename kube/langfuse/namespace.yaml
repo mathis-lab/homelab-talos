@@ -1,0 +1,12 @@
+# Namespace de Langfuse, créé AVANT les charts (helm --create-namespace ne pose pas les
+# labels PSA). `restricted` : web, worker, Valkey, SeaweedFS et son hook (values.yaml),
+# ClickHouse et Keeper (contextes par défaut de l'opérateur) et Postgres CNPG tournent
+# tous non root, sans capabilities, seccomp RuntimeDefault.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: langfuse
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

@@ -1,0 +1,128 @@
+# playwright-mcp (Microsoft) : navigateur Chromium headless piloté par MCP, joint uniquement par le Pomerium
+# partagé (../mcp-auth), qui porte l'OAuth du connecteur Claude. Il navigue vers les UIs web du cluster par
+# leur Service interne (http://<svc>.<ns>.svc.cluster.local:<port>, table dans README.md) : ce sont les
+# mêmes backends que les Ingress Tailscale (../tailscale/ingress-dashboards.yaml).
+#
+# Pas de bearer entre Pomerium et le serveur (Pomerium retire Authorization sur une route MCP) : seul le pod
+# Pomerium peut joindre le port MCP (CNP playwright-mcp), et les sondes passent par exec (pas d'entrée `host`).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: playwright-mcp
+  namespace: mcp-browser
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: playwright-mcp
+  namespace: mcp-browser
+  labels:
+    app.kubernetes.io/name: playwright-mcp
+    app.kubernetes.io/instance: playwright-mcp
+spec:
+  replicas: 1
+  # Un seul navigateur, sessions MCP en mémoire : pas de surge (deux pods = sessions coupées de toute façon).
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: playwright-mcp
+      app.kubernetes.io/instance: playwright-mcp
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: playwright-mcp
+        app.kubernetes.io/instance: playwright-mcp
+    spec:
+      serviceAccountName: playwright-mcp
+      # Pas de priorityClassName : outil de confort, premier évincé si le node manque de RAM.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000 # utilisateur `node` de l'image
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: playwright-mcp
+          image: mcr.microsoft.com/playwright/mcp:v0.0.83
+          # L'entrypoint de l'image fixe déjà `--headless --browser chromium --no-sandbox` (tini en tête) :
+          # ces args s'y ajoutent.
+          args:
+            - --host=0.0.0.0
+            - --port=8000
+            # Host validé par Pomerium en amont (il réécrit Host vers le Service).
+            - --allowed-hosts=*
+            # Profil en mémoire, un contexte par session MCP : rien ne persiste (cookies, logins) au restart.
+            - --isolated
+            - --output-dir=/tmp/playwright-output
+            - --viewport-size=1440x900
+            - --block-service-workers
+            # Échec immédiat hors de la liste (au lieu d'un timeout sur la CNP). PAS une frontière de
+            # sécurité (ne couvre pas les redirections) : c'est la CNP qui borne. Garder les deux alignés.
+            - --allowed-origins=http://homepage.homepage.svc.cluster.local:3000;http://kps-grafana.monitoring.svc.cluster.local;http://kps-kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090;http://kps-kube-prometheus-stack-alertmanager.monitoring.svc.cluster.local:9093;http://ntfy.monitoring.svc.cluster.local;http://longhorn-frontend.longhorn-system.svc.cluster.local;http://hubble-ui.kube-system.svc.cluster.local;http://mongo-express.mongodb.svc.cluster.local:8081;http://ollama.ollama.svc.cluster.local:11434;http://openhands.openhands.svc.cluster.local:8000;http://web.demo.svc.cluster.local;http://legidata-api.legidata.svc.cluster.local;http://home.portfolio.svc.cluster.local;http://devbox.dev.svc.cluster.local:3000;http://devbox.dev.svc.cluster.local:3001;http://devbox.dev.svc.cluster.local:3002;http://devbox.dev.svc.cluster.local:3003;http://devbox.dev.svc.cluster.local:3004;http://devbox.dev.svc.cluster.local:3005;http://devbox.dev.svc.cluster.local:3006;http://devbox.dev.svc.cluster.local:3007;http://devbox.dev.svc.cluster.local:3008;http://devbox.dev.svc.cluster.local:3009;http://devbox.dev.svc.cluster.local:5173;http://devbox.dev.svc.cluster.local:5174;http://devbox.dev.svc.cluster.local:5175;http://devbox.dev.svc.cluster.local:5176;http://devbox.dev.svc.cluster.local:5177;http://devbox.dev.svc.cluster.local:5178;http://devbox.dev.svc.cluster.local:5179;http://devbox.dev.svc.cluster.local:4000;http://devbox.dev.svc.cluster.local:4001;http://devbox.dev.svc.cluster.local:4002;http://devbox.dev.svc.cluster.local:4003;http://devbox.dev.svc.cluster.local:4004;http://devbox.dev.svc.cluster.local:4005;http://devbox.dev.svc.cluster.local:4006;http://devbox.dev.svc.cluster.local:4007;http://devbox.dev.svc.cluster.local:4008;http://devbox.dev.svc.cluster.local:4009
+          env:
+            # HOME de l'utilisateur node (cache fontconfig, profil temporaire) : sur l'emptyDir.
+            - name: HOME
+              value: /home/node
+          ports:
+            - name: http
+              containerPort: 8000
+          # Pas d'endpoint de santé dédié : connexion TCP locale, depuis le conteneur (aucune règle d'entrée
+          # `host` sur la CNP, qui ouvrirait le port MCP aux pods hostNetwork du node).
+          readinessProbe:
+            exec:
+              command: ["node", "-e", "require('net').connect(8000,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
+            periodSeconds: 30
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["node", "-e", "require('net').connect(8000,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
+            initialDelaySeconds: 20
+            periodSeconds: 60
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: home
+              mountPath: /home/node
+            - name: tmp
+              mountPath: /tmp
+            # Chromium partage ses rendus par /dev/shm : 64 Mi par défaut, trop peu (onglets qui crashent).
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: home
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: playwright-mcp
+  namespace: mcp-browser
+spec:
+  selector:
+    app.kubernetes.io/name: playwright-mcp
+    app.kubernetes.io/instance: playwright-mcp
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http

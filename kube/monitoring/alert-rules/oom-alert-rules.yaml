@@ -1,0 +1,63 @@
+# Règles d'alerte SUPPLÉMENTAIRES (en plus des ~33 PrometheusRule livrées par
+# kube-prometheus-stack, qui couvrent déjà KubePodCrashLooping/KubeContainerWaiting).
+#
+# kube-prometheus-stack alerte sur le CRASHLOOP, mais aucune règle par défaut ne
+# dit explicitement « ce conteneur s'est fait OOMKill ». On comble ça ici.
+# Source : kube-state-metrics (déjà scrappé), métrique
+#   kube_pod_container_status_last_terminated_reason{reason="OOMKilled"}.
+#
+# Découvert automatiquement (ruleSelectorNilUsesHelmValues: false dans les values
+# kps) ; le label release: kps est inutile mais gardé par convention.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: oom-rules
+  namespace: monitoring
+  labels:
+    release: kps
+spec:
+  groups:
+    - name: oom.rules
+      rules:
+        # AVANT l'OOMKill : un conteneur tient > 90 % de sa limite mémoire depuis 5 min.
+        # Donne le temps d'agir (baisser la charge, monter la limite) au lieu de
+        # constater le kill a posteriori. `max by` des DEUX côtés : neutralise les
+        # labels parasites (id/name côté cadvisor, uid/node côté kube-state-metrics)
+        # qui casseraient le matching de la division. Les conteneurs SANS limite sont
+        # absents du dénominateur → pas d'alerte (voulu).
+        - alert: ContainerNearMemoryLimit
+          expr: |
+            max by (namespace, pod, container) (
+              container_memory_working_set_bytes{container!="", image!=""}
+            )
+              /
+            max by (namespace, pod, container) (
+              kube_pod_container_resource_limits{resource="memory"}
+            ) > 0.90
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Mémoire > 90 % de la limite — {{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }})"
+            description: >-
+              Le conteneur {{ $labels.container }} du pod {{ $labels.pod }}
+              (namespace {{ $labels.namespace }}) utilise {{ $value | humanizePercentage }}
+              de sa limite mémoire depuis 5 min — OOMKill imminent si la charge continue.
+              Réduire la charge ou augmenter resources.limits.memory.
+
+        # Un conteneur a été tué pour dépassement mémoire dans les 10 dernières min.
+        - alert: PodContainerOOMKilled
+          expr: |
+            max_over_time(
+              kube_pod_container_status_last_terminated_reason{reason="OOMKilled"}[10m]
+            ) == 1
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "OOMKilled — {{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }})"
+            description: >-
+              Le conteneur {{ $labels.container }} du pod {{ $labels.pod }}
+              (namespace {{ $labels.namespace }}) a été tué pour dépassement de sa
+              limite mémoire (OOMKilled). Augmenter resources.limits.memory ou réduire
+              la charge mémoire du conteneur.

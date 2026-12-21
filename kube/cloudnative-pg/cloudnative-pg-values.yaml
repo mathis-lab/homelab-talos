@@ -1,0 +1,40 @@
+# CloudNativePG — values Helm de l'OPÉRATEUR.
+# Chart : cnpg/cloudnative-pg 0.29.0 (opérateur 1.30.0), repo https://cloudnative-pg.github.io/charts
+#
+# L'opérateur installe les CRD (Cluster, Database, Pooler, ScheduledBackup…) et un
+# Deployment qui réconcilie les ressources `Cluster` de TOUS les namespaces. Une base
+# = une ressource `Cluster` versionnée dans le dossier de l'app (ex. kube/systems/legidata/).
+
+# 1 réplica suffit (leader-election si on scale un jour).
+replicaCount: 1
+
+# Infra ops : sous systems-important (les bases elles-mêmes), cf. kube/priorityclasses.
+# L'opérateur absent ne coupe PAS les bases déjà lancées : il ne fait que réconcilier.
+priorityClassName: cluster-infra
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+config:
+  # Watch cluster-wide (défaut) : les `Cluster` vivent dans le ns de chaque app.
+  clusterWide: true
+
+# CRD gérées par le chart (créées à l'install, mises à jour à l'upgrade).
+crds:
+  create: true
+
+monitoring:
+  # PodMonitor de l'OPÉRATEUR (métriques de réconciliation). kps découvre tous les
+  # PodMonitor (serviceMonitorSelectorNilUsesHelmValues: false). Les métriques des
+  # INSTANCES Postgres se déclarent par Cluster (PodMonitor dans le dossier de l'app).
+  podMonitorEnabled: true
+  # Dashboard officiel CNPG, chargé par le sidecar Grafana (label grafana_dashboard=1,
+  # sidecar en NAMESPACE=ALL : la ConfigMap peut rester dans cnpg-system).
+  grafanaDashboard:
+    create: true
+    labels:
+      grafana_dashboard: "1"

@@ -1,0 +1,10 @@
+# Déploiement CI de la brique (kube/deploy/README.md) : appliqué au merge sur main par kube-deploy.yml.
+# kubelet-serving-cert-approver (manifeste distant épinglé v0.12.1) reste à la main : cf. README.
+mode: auto
+helm:
+  - release: metrics-server
+    namespace: kube-system
+    chart: metrics-server/metrics-server
+    repo: https://kubernetes-sigs.github.io/metrics-server/
+    version: 3.14.0
+    values: [metrics-server-values.yaml]

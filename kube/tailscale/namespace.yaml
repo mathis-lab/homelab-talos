@@ -1,0 +1,22 @@
+# Namespace de l'operator Tailscale ET de ses proxies.
+#
+# Pod Security Admission "privileged" OBLIGATOIRE ici.
+# Pourquoi : un proxy qui expose un Service TCP/L4 (annotation tailscale.com/expose
+# ou loadBalancerClass: tailscale) tourne en mode KERNEL → conteneurs `sysctler` +
+# `tailscale` en securityContext.privileged=true (DNAT iptables vers la ClusterIP).
+# Le défaut cluster Talos est "baseline" → ces pods sont REFUSÉS par PSA.
+# (Les proxies Ingress L7 tournent en userspace, non privilégiés, et passaient.)
+#
+# Symptôme sans ce label : StatefulSet proxy bloqué 0/1, event FailedCreate :
+#   violates PodSecurity "baseline:latest": privileged (containers "sysctler",
+#   "tailscale" must not set securityContext.privileged=true)
+#
+# À appliquer AVANT le helm install de l'operator (cf. README Étape 2).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tailscale
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/warn: privileged
+    pod-security.kubernetes.io/audit: privileged

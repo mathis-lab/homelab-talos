@@ -1,0 +1,50 @@
+# RecurringJobs Longhorn — snapshots locaux + TRIM planifiés.
+# Ressources namespacées dans longhorn-system, appliquées UNE fois :
+#   kubectl apply -f kube/longhorn/recurringjobs.yaml
+#
+# GROUPE `default` : Longhorn attache automatiquement les jobs de ce groupe à TOUT
+# volume qui n'a AUCUN label recurring-job — donc à tous les volumes existants ET
+# futurs, sans câblage par-volume. (Dès qu'un volume reçoit un label recurring-job
+# explicite, il sort du groupe `default`.)
+#
+# ⚠️ SNAPSHOT ≠ BACKUP : un snapshot Longhorn est LOCAL (copy-on-write, même disque).
+# Rollback rapide (« j'ai cassé un truc il y a 3 h »), mais il ne survit PAS à la
+# perte du disque/node. Pas de backup off-site ici (il faudrait un job `backup` vers S3).
+---
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: snapshot-periodic
+  namespace: longhorn-system
+spec:
+  # Toutes les 6 h (00/06/12/18 UTC — Talos tourne en UTC). Snapshot local seul → cheap.
+  cron: "0 */6 * * *"
+  task: snapshot
+  groups:
+    - default
+  # 4 snapshots conservés ≈ 24 h de points de restauration locaux. Garder ce nombre
+  # bas : une chaîne longue coûte de l'espace et pèse un peu sur les I/O.
+  retain: 4
+  # Nb de volumes traités en parallèle : 1 = on ménage le node unique.
+  concurrency: 1
+---
+# TRIM périodique du filesystem : rend à Longhorn les blocs morts (thin-provisioning),
+# sinon l'actualSize des volumes gonfle (WiredTiger réécrit ses fichiers sans cesse).
+# Dans `default` car les volumes du homelab NE SONT PAS chiffrés : sur un volume LUKS
+# ouvert sans `--allow-discards`, le fstrim échoue (« discard operation is not
+# supported ») — si un jour une SC chiffrée arrive, passer ce job en groupe opt-in.
+# ⚠️ Ne PAS combiner avec l'option de montage `discard` continue.
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: filesystem-trim
+  namespace: longhorn-system
+spec:
+  # Hebdomadaire, dimanche 03:00 UTC (heure creuse, décalé des snapshots).
+  cron: "0 3 * * 0"
+  task: filesystem-trim
+  groups:
+    - default
+  # Sans objet pour un trim (pas de points de restauration), mais le champ est requis.
+  retain: 0
+  concurrency: 1

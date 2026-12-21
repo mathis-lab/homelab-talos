@@ -1,0 +1,163 @@
+# Règles d'alerte SUPPLÉMENTAIRES ciblant deux trous des règles par défaut de
+# kube-prometheus-stack, spécifiques à CE cluster :
+#
+#   1. cert-manager — aucune règle kps ne surveille l'EXPIRATION ni le NOT-READY
+#      des certificats. Important ici car les noms internes/.ts.net utilisent une
+#      CA self-signed dédiée (cf. CLAUDE.md) : si un Certificate ne se renouvelle
+#      pas, on le découvre quand le TLS casse, pas avant.
+#      Métriques : certmanager_certificate_expiration_timestamp_seconds /
+#      certmanager_certificate_ready_status (job "cert-manager", ServiceMonitor
+#      activé dans kube/cert-manager/cert-manager-values.yaml).
+#      NB labels : namespace de l'objet Certificate = `exported_namespace`
+#      (le label `namespace` vaut "cert-manager", celui du pod exporter).
+#
+#   2. Longhorn — seul backend de stockage (StorageClass par défaut). kps alerte
+#      sur le remplissage des PV/PVC mais PAS sur la santé Longhorn elle-même.
+#      Métrique : longhorn_volume_robustness encodée par label `state`
+#      (healthy/degraded/faulted) à valeur 0/1 (job "longhorn-backend",
+#      ServiceMonitor kube/monitoring/longhorn-servicemonitor.yaml).
+#      Mono-node (replicaCount 1) : un volume passe rarement par "degraded", il
+#      tombe direct en "faulted" si son unique replica meurt. La règle degraded
+#      prend tout son sens en multi-node (3 replicas) — on la garde déjà en place.
+#      + instance-manager : après un upgrade Longhorn, les volumes restés attachés
+#      continuent de tourner dans l'ANCIEN instance-manager (live engine upgrade ≠
+#      migration de pod). Vécu 2026-10 : un instance-manager v1.11 resté en place
+#      après 1.11 → 1.13 a fui ~1,2 Gi/jour de RSS jusqu'à 13 Gi (lesson.md #40).
+#      Métriques : kube_pod_info (kube-state-metrics) + cAdvisor (kubelet).
+#
+# Découvert automatiquement (ruleSelectorNilUsesHelmValues: false) ; label
+# release: kps inutile mais gardé par convention.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: infra-rules
+  namespace: monitoring
+  labels:
+    release: kps
+spec:
+  groups:
+    - name: cert-manager.rules
+      rules:
+        # Un Certificate n'est plus Ready (renouvellement échoué, issuer KO…).
+        - alert: CertManagerCertNotReady
+          expr: |
+            certmanager_certificate_ready_status{condition!="True"} == 1
+          for: 15m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Certificat non prêt — {{ $labels.exported_namespace }}/{{ $labels.name }}"
+            description: >-
+              Le Certificate {{ $labels.name }} (namespace
+              {{ $labels.exported_namespace }}, issuer {{ $labels.issuer_name }})
+              n'est pas dans l'état Ready depuis 15 min. Vérifier l'issuer et le
+              CertificateRequest associé.
+
+        # Certificat qui expire bientôt (warning à 21 j — marge de renouvellement).
+        - alert: CertManagerCertExpirySoon
+          expr: |
+            certmanager_certificate_expiration_timestamp_seconds - time() < (21 * 24 * 3600)
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "Certificat expire bientôt — {{ $labels.exported_namespace }}/{{ $labels.name }}"
+            description: >-
+              Le certificat {{ $labels.name }} (namespace
+              {{ $labels.exported_namespace }}) expire dans moins de 21 jours.
+              Normalement renouvelé automatiquement par cert-manager ; si l'alerte
+              persiste, le renouvellement est probablement bloqué.
+
+        # Expiration imminente (critique à 72 h — le renouvellement auto a échoué).
+        - alert: CertManagerCertExpiryCritical
+          expr: |
+            certmanager_certificate_expiration_timestamp_seconds - time() < (72 * 3600)
+          for: 1h
+          labels:
+            severity: critical
+          annotations:
+            summary: "Certificat expire dans <72h — {{ $labels.exported_namespace }}/{{ $labels.name }}"
+            description: >-
+              Le certificat {{ $labels.name }} (namespace
+              {{ $labels.exported_namespace }}) expire dans moins de 72 heures et
+              n'a pas été renouvelé. Intervention requise (le TLS va casser).
+
+    - name: longhorn.rules
+      rules:
+        # Volume dégradé : au moins un replica manquant (pertinent en multi-node).
+        - alert: LonghornVolumeDegraded
+          expr: |
+            longhorn_volume_robustness{state="degraded"} == 1
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Volume Longhorn dégradé — {{ $labels.pvc_namespace }}/{{ $labels.pvc }}"
+            description: >-
+              Le volume {{ $labels.volume }} (PVC {{ $labels.pvc_namespace }}/{{ $labels.pvc }})
+              est dégradé depuis 10 min (replica manquant). Vérifier l'état des
+              replicas dans l'UI Longhorn.
+
+        # Volume en faute : plus aucun replica sain → données inaccessibles.
+        - alert: LonghornVolumeFaulted
+          expr: |
+            longhorn_volume_robustness{state="faulted"} == 1
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Volume Longhorn EN FAUTE — {{ $labels.pvc_namespace }}/{{ $labels.pvc }}"
+            description: >-
+              Le volume {{ $labels.volume }} (PVC {{ $labels.pvc_namespace }}/{{ $labels.pvc }})
+              est en état "faulted" : plus aucun replica sain, données
+              inaccessibles. Intervention immédiate.
+
+        # Disque Longhorn presque plein → plus de provisioning / volumes en lecture seule.
+        - alert: LonghornDiskAlmostFull
+          expr: |
+            (longhorn_disk_usage_bytes / longhorn_disk_capacity_bytes) > 0.85
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Disque Longhorn >85% — node {{ $labels.node }} ({{ $labels.disk }})"
+            description: >-
+              Le disque {{ $labels.disk }} du node {{ $labels.node }} est rempli à
+              plus de 85%. Au-delà du seuil, Longhorn arrête le provisioning et peut
+              passer des volumes en lecture seule. Libérer de l'espace ou étendre.
+
+        # Plus d'un instance-manager V1 sur un node pendant 24 h = des volumes tournent
+        # encore dans l'instance-manager d'une version Longhorn précédente (il ne
+        # disparaît que quand plus aucun volume n'y est attaché). Normal quelques
+        # minutes/heures pendant un upgrade, anormal au-delà.
+        - alert: LonghornStaleInstanceManager
+          expr: |
+            count by (node) (kube_pod_info{namespace="longhorn-system", pod=~"instance-manager-.*"}) > 1
+          for: 24h
+          labels:
+            severity: warning
+          annotations:
+            summary: "Instance-manager Longhorn obsolète — node {{ $labels.node }}"
+            description: >-
+              {{ $value }} instance-managers tournent sur le node {{ $labels.node }}
+              depuis 24 h : des volumes sont encore servis par l'instance-manager
+              d'une ancienne version (non migrés après upgrade). Les détacher /
+              rattacher — runbook kube/longhorn/README.md § 8.
+
+        # Un instance-manager sain consomme quelques centaines de Mi (≈ 0,5 Gi pour
+        # ~10 volumes). Au-delà de 3 Gi, c'est une fuite (cf. lesson.md #40) : pas de
+        # limite mémoire possible (un OOM kill couperait TOUS les volumes du node),
+        # donc on alerte tôt.
+        - alert: LonghornInstanceManagerMemoryHigh
+          expr: |
+            max by (node, pod) (container_memory_working_set_bytes{namespace="longhorn-system", pod=~"instance-manager-.*", container="instance-manager"}) > 3 * 1024^3
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Instance-manager Longhorn > 3 Gi — {{ $labels.pod }}"
+            description: >-
+              L'instance-manager {{ $labels.pod }} (node {{ $labels.node }}) utilise
+              {{ $value | humanize1024 }}B de mémoire depuis 30 min (normal : < 1 Gi).
+              Vérifier son image (instance-manager obsolète ?) et migrer ses volumes —
+              runbook kube/longhorn/README.md § 8.

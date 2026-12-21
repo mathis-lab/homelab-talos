@@ -1,0 +1,8 @@
+{
+  "name": "talos-homelab",
+  "private": true,
+  "description": "Outillage local du repo (aucune dépendance).",
+  "scripts": {
+    "devbox:build": "bash scripts/devbox-build.sh"
+  }
+}

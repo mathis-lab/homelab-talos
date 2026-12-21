@@ -1,0 +1,22 @@
+# Générés par talosctl (cf. talos/README.md) — vivent dans talos/
+talos/secrets.yaml
+talos/controlplane.yaml
+talos/worker.yaml
+talos/talosconfig
+talos/kubeconfig
+# Sauvegardes de bascule (snapshot etcd, config machine) : contiennent tous les Secrets
+talos/etcd-*.db*
+talos/mc-*.yaml
+# Filets de sécurité si générés ailleurs (ancienne arborescence)
+secrets.yaml
+controlplane.yaml
+worker.yaml
+talosconfig
+kubeconfig
+secrets.txt
+/data/
+.devbox-build.env
+# Post-renderer n8n : manifests Helm rendus, transitoires (kube/systems/n8n/postrender/)
+kube/systems/n8n/postrender/all.yaml
+# kube/systems/deploy.sh : overlays temporaires
+kube/.render-*/

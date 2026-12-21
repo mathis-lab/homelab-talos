@@ -1,0 +1,144 @@
+# OpenHands (Agent Canvas) : agent de code autonome, branché sur Qwen4-35B-A3B
+# servi par l'Ollama du PC (GPU hors cluster, via le tailnet).
+#
+# Chart officiel `helm/agent-canvas` du repo OpenHands/OpenHands. Il n'est publié dans
+# AUCUN repo Helm : on l'installe depuis un clone du tag v1.57.0 (cf. README). Le pin
+# porte donc sur le TAG git + `image.tag` ci-dessous (pas de `--version` possible
+# sur un chart local).
+#
+# ⚠️ Pas de sandbox par conversation : UI, agent-server et automatisations tournent
+#    dans UN SEUL pod, sur UN SEUL PVC. Le code écrit par l'agent s'exécute dans ce
+#    pod → isolation réseau Cilium (networkpolicy.yaml), aucun droit API Kubernetes.
+# ⚠️ Aucune authentification dans l'UI → tailnet uniquement, tag:k8s (admins only).
+
+fullnameOverride: openhands
+
+image:
+  repository: ghcr.io/openhands/agent-canvas
+  # Release 1.57.0 (2026-12-18), épinglée par digest (index multi-arch ghcr). Contient
+  # le fix mars-web-bridge.mjs qui cassait la 1.27.0 (lesson.md #39). Même tag que le
+  # clone git du chart : les deux se bumpent ensemble.
+  tag: "1.57.0@sha256:729e55e26cc3f325aa61ec8155405f695057f6cadec6f1d6596941c7c1df3fc3"
+  pullPolicy: IfNotPresent
+
+# Aucun accès à l'API Kubernetes : pas de RoleBinding, pas de token monté.
+# (Le mode « vibecoding qui déploie dans le cluster » du chart reste coupé.)
+serviceAccount:
+  create: true
+  automountServiceAccountToken: false
+rbac:
+  enabled: false
+  namespaces: []
+  clusterAdmin: false
+
+service:
+  type: ClusterIP   # jamais NodePort/LoadBalancer : l'UI n'a pas d'auth
+  port: 8000
+
+# Exposition : Ingress Tailscale dans kube/tailscale/ingress-dashboards.yaml
+# (même endroit que les autres UIs), pas l'Ingress du chart.
+ingress:
+  enabled: false
+
+# Un PVC Longhorn monté en subPath : ~/.openhands (settings, secrets chiffrés,
+# historique, SQLite des automatisations, OH_SECRET_KEY) + ~/workspace (repos clonés).
+# Nom du PVC : data-openhands-0. Agrandir = patcher le PVC (Longhorn étend en ligne).
+persistence:
+  enabled: true
+  mounts:
+    - mountPath: /home/openhands/.openhands
+      subPath: openhands
+    - mountPath: /home/openhands/workspace
+      subPath: workspace
+    # Caches pip/npm/uv : évite de tout retélécharger à chaque redémarrage.
+    - mountPath: /home/openhands/.cache
+      subPath: cache
+  size: 30Gi
+  storageClassName: longhorn
+  accessModes:
+    - ReadWriteOnce
+
+config:
+  # PAS de LLM_MODEL / LLM_BASE_URL / LLM_API_KEY ici : Agent Canvas les ignore
+  # (vérifié). Les modèles sont déclarés comme profils dans llm-profiles.yaml.
+  extraEnv:
+    # git refuse les dépôts dont le propriétaire n'est pas l'uid courant (« dubious
+    # ownership »). Les subPath du PVC sont créés par le kubelet en root (fsGroup ne
+    # change que le groupe) → `git rev-parse` échoue sur /home/openhands/workspace.
+    # Pas de chown possible (PSA restricted, pas d'init root) : on déclare le dossier
+    # sûr via la config git par variables d'env (équivaut à un ~/.gitconfig).
+    - name: GIT_CONFIG_COUNT
+      value: "1"
+    - name: GIT_CONFIG_KEY_0
+      value: safe.directory
+    - name: GIT_CONFIG_VALUE_0
+      value: "*"
+    # URL publique (tailnet) de l'agent-server. Sert de redirect_uri OAuth aux serveurs MCP
+    # ({OH_WEB_URL}/api/mcp/oauth/redirect) : un client CIMD (agent-setup.yaml) ne suit que cette
+    # variable, pas l'URL envoyée par le navigateur. Doit correspondre au document CIMD servi par
+    # Pomerium (kube/mcp-auth/pomerium-config.yaml, route openhands-mcp-client). Sans chemin : la
+    # partie chemin deviendrait le root_path de l'API.
+    - name: OH_WEB_URL
+      value: https://openhands.tailnet-xxxx.ts.net
+    # Traces OpenTelemetry → Langfuse (../../langfuse) : le SDK de l'agent émet un span par
+    # conversation > étape (agent.step) > appel LLM (llm.completion) / outil (tool.execute), avec
+    # leur durée. Langfuse n'accepte que http/protobuf. Auth = en-tête Basic (clés du projet
+    # Langfuse « openhands »), dans le Secret `openhands-langfuse` créé hors git (README § Traces).
+    # optional : sans Secret le pod démarre quand même (l'export échoue en 401, l'agent marche).
+    - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+      value: http://langfuse-web.langfuse.svc:3000/api/public/otel/v1/traces
+    - name: OTEL_EXPORTER_OTLP_TRACES_PROTOCOL
+      value: http/protobuf
+    - name: OTEL_EXPORTER_OTLP_TRACES_HEADERS
+      valueFrom:
+        secretKeyRef:
+          name: openhands-langfuse
+          key: otlpHeaders
+          optional: true
+    - name: OTEL_SERVICE_NAME
+      value: openhands
+
+# Clés lues depuis le Secret `openhands-keys`, créé HORS git (cf. README § Secrets) :
+#   - ohSecretKey   → OH_SECRET_KEY : chiffre les secrets enregistrés dans l'UI (tokens
+#                     GitHub…). Doit rester IDENTIQUE à la valeur qui a chiffré le PVC ;
+#   - sessionApiKey → OH_SESSION_API_KEYS_0 : la « Clé API » demandée par l'UI.
+# Sans Secret, l'entrypoint les génère sur le PVC : perdre le PVC = secrets illisibles,
+# et la clé n'est connue que du pod. Avec, elles sont sauvegardables et rotatables.
+secrets:
+  ohSecretKey:
+    existingSecret: openhands-keys
+    key: ohSecretKey
+  sessionApiKey:
+    existingSecret: openhands-keys
+    key: sessionApiKey
+
+# Forme « machine de dev » (comme la devbox) : request << limit, l'agent lance des
+# builds/tests dans le pod. ephemeral-storage borné : le workspace est sur le PVC.
+# Le LLM ne tourne PAS ici (GPU du PC) : pas besoin de plus de RAM.
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+    ephemeral-storage: 1Gi
+  limits:
+    cpu: "4"
+    memory: 6Gi
+    ephemeral-storage: 8Gi
+
+# Conforme PSA `restricted` (namespace.yaml) : non-root, seccomp, sans capabilities.
+podSecurityContext:
+  seccompProfile:
+    type: RuntimeDefault
+  fsGroup: 10001
+  # Pas de chown récursif du workspace (node_modules) à chaque boot.
+  fsGroupChangePolicy: OnRootMismatch
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+
+# Le chart n'expose pas `priorityClassName` → priorité 0 : c'est lui qui cède
+# en premier sous pression, ce qui convient à un outil de dev.

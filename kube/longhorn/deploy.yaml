@@ -1,0 +1,14 @@
+# Déploiement CI de la brique (kube/deploy/README.md) : appliqué au merge sur main par kube-deploy.yml.
+# Le chart Longhorn (stockage de tous les PVC) est en mode MANUAL : jamais au merge, lancement explicite
+# (workflow_dispatch module=longhorn) dans une fenêtre annoncée, après les étapes de montée de version du README.
+mode: auto
+manifests:
+  - recurringjobs.yaml
+helm:
+  - release: longhorn
+    namespace: longhorn-system
+    chart: longhorn/longhorn
+    repo: https://charts.longhorn.io
+    version: 1.13.0
+    values: [longhorn-values.yaml]
+    mode: manual

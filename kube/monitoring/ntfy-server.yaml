@@ -1,0 +1,128 @@
+# Serveur ntfy SELF-HOST (binwiederhier/ntfy) — destinataire des alertes.
+#
+# Pourquoi self-host plutôt que ntfy.sh public : sur ntfy.sh, n'importe qui
+# connaissant le nom du topic voit tes alertes. Ici ntfy n'est joignable que via
+# le tailnet (Ingress Tailscale privé) → cohérent avec l'ethos « interne = .ts.net ».
+#
+# Chaîne complète : Prometheus → Alertmanager → bridge ntfy-alertmanager → CE serveur.
+# Le bridge publie sur http://ntfy.monitoring.svc.cluster.local (cf. config scfg, README).
+# UI web exposée : https://ntfy.<tailnet>.ts.net (Ingress, cf. kube/tailscale/ingress-dashboards.yaml).
+#
+# Accès : pas d'auth (privé derrière le tailnet → auth-default-access reste à
+# "read-write"). Pour verrouiller par token, voir la doc ntfy (auth-file + users).
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ntfy-server-config
+  namespace: monitoring
+data:
+  server.yml: |
+    base-url: "https://ntfy.tailnet-xxxx.ts.net"
+    # Port non privilégié (pas besoin de root) ; le Service mappe 80 → 8080.
+    listen-http: ":8080"
+    # Derrière l'Ingress Tailscale (proxy) : ntfy lit le vrai client via X-Forwarded-For.
+    behind-proxy: true
+    cache-file: "/var/lib/ntfy/cache.db"
+    cache-duration: "12h"
+    attachment-cache-dir: "/var/lib/ntfy/attachments"
+---
+# Persistance du cache (messages récents) + pièces jointes. RWO Longhorn.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ntfy-data
+  namespace: monitoring
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: longhorn
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ntfy
+  namespace: monitoring
+  labels:
+    app: ntfy
+spec:
+  replicas: 1
+  # PVC RWO + données locales → pas de rolling à 2 pods en parallèle.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ntfy
+  template:
+    metadata:
+      labels:
+        app: ntfy
+    spec:
+      # Priorité de survie (cf. ../priorityclasses) : ntfy = chaîne d'alerting.
+      priorityClassName: cluster-infra
+      # Durcissement PSA "restricted" : ntfy n'a besoin d'AUCUN privilège (simple
+      # serveur web sur :8080), contrairement à node-exporter. Il ne doit donc pas
+      # « profiter » du label privileged du ns. fsGroup rend le PVC /var/lib/ntfy
+      # inscriptible par l'UID non-root.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 2121
+        runAsGroup: 2121
+        fsGroup: 2121
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ntfy
+          # Tag FIGÉ. /!\ vérifier la dernière stable (non vérifiable hors cluster).
+          image: docker.io/binwiederhier/ntfy:v2.23.0
+          command: ["ntfy"]
+          args: ["serve"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - containerPort: 8080
+              name: http
+          volumeMounts:
+            - name: config
+              mountPath: /etc/ntfy/server.yml
+              subPath: server.yml
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/ntfy
+          readinessProbe:
+            httpGet:
+              path: /v1/health
+              port: 8080
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+      volumes:
+        - name: config
+          configMap:
+            name: ntfy-server-config
+        - name: data
+          persistentVolumeClaim:
+            claimName: ntfy-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ntfy
+  namespace: monitoring
+  labels:
+    app: ntfy
+spec:
+  selector:
+    app: ntfy
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

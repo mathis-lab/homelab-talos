@@ -1,0 +1,24 @@
+machine:
+  install:
+    # ⚠️ Ne sert qu'à l'INSTALLATION d'un node : changer ce tag n'upgrade rien.
+    # L'upgrade passe par `talosctl upgrade` (cf. talos/UPGRADE.md) ; ce tag est bumpé
+    # ensuite pour qu'un futur node s'installe directement dans la bonne version.
+    # Schematic ID = extensions de l'image factory (iscsi, util-linux, nvidia…) :
+    # seule la version change d'un upgrade à l'autre.
+    image: factory.talos.dev/installer/f94d6ccfd2bdd87123a1686350355b80fa43cdf73c910d35c0087e0c0e5e9710:v1.14.5
+    wipe: true
+  kubelet:
+    extraMounts:
+      - destination: /var/mnt/longhorn
+        type: bind
+        source: /var/mnt/longhorn
+        options: [bind, rshared, rw]
+    extraConfig:
+      # GC des images par ÂGE : le kubelet supprime toute image inutilisée depuis 7 jours.
+      # Sans ça, il ne purge qu'au-delà de imageGCHighThresholdPercent (85 % du disque) :
+      # à 13 % de /var, jamais → les anciens `ollama:latest`, `sha-…` de la CI, etc.
+      # s'accumulaient (~128 GB, cf. talos/README.md § Purge des images).
+      # Une image re-servie (rollback CI, Job hebdo) est simplement re-pull.
+      imageMaximumGCAge: 168h
+cluster:
+  allowSchedulingOnControlPlanes: true

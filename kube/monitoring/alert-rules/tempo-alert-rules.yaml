@@ -1,0 +1,87 @@
+# Auto-surveillance de Tempo — écrite après un incident (2026-09-10).
+#
+# CE QUI S'EST PASSÉ : le PVC `storage-tempo-0` est tombé à 0 octet disponible.
+# Tempo a continué à ACCEPTER des spans tout en ne servant plus AUCUNE trace
+# interrogeable : deux blocs restaient bloqués au flush, réessayés à l'infini. Ça ne
+# s'est pas réparé seul. `KubePersistentVolumeFillingUp` (kps) a tiré trop tard et sans
+# dire quoi faire ; rien ne couvrait le vrai symptôme « Tempo ingère mais ne restitue
+# rien », INVISIBLE depuis le seul remplissage du disque.
+#
+# Les trois règles couvrent les trois étages du même incident :
+#   1. le disque va se remplir      → on prévient AVANT (prédiction à 48 h)
+#   2. le flush échoue              → signature exacte du blocage du WAL
+#   3. Tempo a cessé d'ingérer      → la stack d'observabilité est aveugle
+#
+# Prérequis : `serviceMonitor.enabled: true` dans tempo-values.yaml (règles 2 et 3).
+#
+# /!\ Règle 3 sur le homelab : si AUCUNE app n'envoie de traces, elle tire en
+# permanence. Dans ce cas, la retirer (ou la silencer dans Alertmanager).
+#
+# Découvert automatiquement (ruleSelectorNilUsesHelmValues: false) ; label release: kps
+# par convention, comme infra-alert-rules.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: tempo-rules
+  namespace: monitoring
+  labels:
+    release: kps
+spec:
+  groups:
+    - name: tempo.rules
+      rules:
+        # 1. PRÉVENTION — extrapolation de la pente sur 6 h. On veut être prévenu deux
+        #    jours avant, pas quand c'est plein. Plus précoce que
+        #    KubePersistentVolumeFillingUp, qui ne raisonne qu'en pourcentage instantané.
+        - alert: TempoVolumeWillFillUp
+          expr: |
+            predict_linear(
+              kubelet_volume_stats_available_bytes{namespace="monitoring", persistentvolumeclaim="storage-tempo-0"}[6h],
+              48 * 3600
+            ) < 0
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "PVC Tempo plein d'ici 48 h"
+            description: >-
+              À la pente des 6 dernières heures, `storage-tempo-0` sature sous 48 h.
+              Une saturation coince le WAL et rend TOUTES les traces ininterrogeables
+              sans que Tempo cesse d'ingérer. Leviers, dans l'ordre : baisser
+              `tempo.retention` (values), vérifier le plafond
+              `overrides.defaults.ingestion.rate_limit_bytes`, puis agrandir le PVC
+              (procédure dans kube/monitoring/README.md).
+
+        # 2. SIGNATURE EXACTE du blocage. Un flush qui échoue en boucle = des blocs qui
+        #    ne rejoignent jamais le stockage : Tempo accepte les spans et ne les
+        #    restituera jamais.
+        - alert: TempoFlushFailing
+          expr: |
+            increase(tempo_ingester_failed_flushes_total[30m]) > 0
+          for: 30m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Tempo n'arrive plus à flusher ses blocs"
+            description: >-
+              `tempo_ingester_failed_flushes_total` progresse depuis 30 min. Les traces
+              sont ingérées mais n'atteignent pas le stockage — elles seront perdues et
+              ne sont PAS interrogeables. Cause n°1 : plus de place sur le PVC.
+              Vérifier `kubelet_volume_stats_available_bytes` sur `storage-tempo-0` ;
+              un redémarrage du pod est nécessaire une fois la place libérée (le retry
+              seul ne débloque pas).
+
+        # 3. LA STACK EST AVEUGLE. Si Tempo n'ingère plus rien alors que les apps
+        #    tournent, on perd les traces sans le savoir.
+        - alert: TempoNotIngesting
+          expr: |
+            sum(rate(tempo_distributor_bytes_received_total[15m])) == 0
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Tempo ne reçoit plus aucune trace"
+            description: >-
+              Aucun octet reçu par le distributeur depuis 30 min. Soit Alloy ne pousse
+              plus (vérifier le pod `alloy`), soit Tempo refuse (429 : plafond
+              `ingestion.rate_limit_bytes` atteint — visible dans les logs du pod).

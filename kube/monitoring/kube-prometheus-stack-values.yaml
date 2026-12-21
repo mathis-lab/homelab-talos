@@ -1,0 +1,308 @@
+# kube-prometheus-stack pour cluster Talos mono-node (homelab).
+# Fournit : Prometheus + Alertmanager + Grafana + node-exporter + kube-state-metrics
+# + l'operator (CRDs ServiceMonitor/PodMonitor/PrometheusRule).
+#
+# Adapté depuis l'ancienne stack, simplifié :
+#   - plus aucun nodeSelector / affinity DO (on est en mono-node)
+#   - stockage Longhorn (StorageClass "longhorn") au lieu de do-block-storage
+#   - Grafana ACTIVÉ dans le stack (au lieu d'un chart grafana séparé)
+#   - kube-proxy non scrappé (remplacé par Cilium)
+#
+# Control plane Talos : pour scrapper etcd / controller-manager / scheduler,
+# appliquer ../../talos/patches/monitoring.yaml (voir README). Sans ce patch, ces 3
+# cibles apparaîtront "down" dans Prometheus — tout le reste fonctionne.
+
+# --- kube-proxy est remplacé par Cilium : aucune cible à scrapper ---
+kubeProxy:
+  enabled: false
+
+# --- Control plane Talos (metrics exposées via ../../talos/patches/monitoring.yaml) ---
+# /!\ Chart 92 : `serviceMonitor.insecureSkipVerify` (racine) n'existe plus, la clé
+# vit sous `serviceMonitor.tlsConfig` (défaut du chart déjà à true, explicité ici).
+# Laissée à l'ancien endroit, elle serait ignorée sans erreur.
+kubeControllerManager:
+  serviceMonitor:
+    https: true
+    tlsConfig:
+      insecureSkipVerify: true
+kubeScheduler:
+  serviceMonitor:
+    https: true
+    tlsConfig:
+      insecureSkipVerify: true
+kubeEtcd:
+  # Talos : etcd n'est PAS un pod K8s → le chart ne remplit pas les Endpoints seul.
+  # Lister les IP des control-plane (mono-node : IP du node).
+  endpoints:
+    - 192.168.1.26
+  service:
+    enabled: true
+    # Talos expose les métriques etcd en clair sur 2381 (cf. patch monitoring).
+    port: 2381
+    targetPort: 2381
+  serviceMonitor:
+    scheme: http
+
+prometheusOperator:
+  enabled: true
+  # Priorité de survie (cf. ../priorityclasses) : infra ops.
+  priorityClassName: cluster-infra
+
+kubeStateMetrics:
+  enabled: true
+
+nodeExporter:
+  enabled: true
+
+# Priorité de survie des SOUS-CHARTS (cf. ../priorityclasses). /!\ Les clés
+# ci-dessus (kubeStateMetrics / nodeExporter) sont les TOGGLES du chart PARENT ;
+# les values des sous-charts se passent sous le nom de la dépendance aliasée
+# (kube-state-metrics / prometheus-node-exporter), d'où ces deux blocs séparés.
+kube-state-metrics:
+  priorityClassName: cluster-infra
+
+prometheus-node-exporter:
+  priorityClassName: cluster-infra
+
+# ----------------------------- Prometheus -----------------------------
+prometheus:
+  prometheusSpec:
+    # Priorité de survie (cf. ../priorityclasses) : infra ops.
+    priorityClassName: cluster-infra
+    # 1 réplica en mono-node. Multi-node : passer à 2 (2 TSDB indépendantes, le
+    # Service load-balance) + podAntiAffinity soft sur app.kubernetes.io/name=prometheus.
+    replicas: 1
+    retention: 15d
+    retentionSize: "18GB"
+    # Découvre TOUS les ServiceMonitor/PodMonitor/Rules du cluster, pas seulement
+    # ceux taggés "release: kps" (utile pour Cilium, Longhorn, cert-manager...).
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    probeSelectorNilUsesHelmValues: false
+    # /!\ Leçon : un working-set qui « plafonne » juste sous la limite est
+    # souvent un ARTEFACT (Prometheus OOMKillé avant de tenir son working-set
+    # complet — head block 2h + règles SLO apiserver sur [1d]/[3d]). Si l'alerte
+    # ContainerNearMemoryLimit tire sur prometheus, monter la limite (une charge
+    # plus forte tient à request 4Gi / limit 6Gi) plutôt que de baisser la rétention.
+    resources:
+      requests:
+        cpu: 250m
+        memory: 1Gi
+      limits:
+        memory: 2Gi
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: longhorn
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 20Gi
+
+# ----------------------------- Alertmanager ---------------------------
+alertmanager:
+  enabled: true
+  # Routage + destinataire. Sans ce bloc, la config par défaut envoie tout vers
+  # un receiver "null" (alertes visibles dans l'UI, mais AUCUNE notification).
+  # ntfy n'a pas de receiver natif Alertmanager → on passe par le bridge
+  # ntfy-alertmanager (cf. kube/monitoring/ntfy-alertmanager.yaml), joignable in-cluster.
+  config:
+    route:
+      group_by: ["namespace", "alertname"]
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+      receiver: "ntfy"
+      routes:
+        # Watchdog = alerte qui s'allume EN PERMANENCE (preuve que la chaîne
+        # d'alerting est vivante) → ne pas notifier, juste l'absorber.
+        - receiver: "null"
+          matchers:
+            - alertname = "Watchdog"
+    receivers:
+      - name: "null"
+      - name: "ntfy"
+        webhook_configs:
+          # Service ClusterIP du bridge (in-cluster only). send_resolved pour
+          # recevoir aussi la notification "résolu".
+          - url: "http://ntfy-alertmanager.monitoring.svc.cluster.local:8080"
+            send_resolved: true
+  alertmanagerSpec:
+    # Priorité de survie (cf. ../priorityclasses) : infra ops (alerting).
+    priorityClassName: cluster-infra
+    # Multi-node : passer à 3 (cluster gossip géré nativement par l'operator) +
+    # podAntiAffinity soft — l'alerting est la meilleure pièce HA au meilleur ratio.
+    replicas: 1
+    storage:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: longhorn
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 2Gi
+
+# ------------------------------- Grafana ------------------------------
+grafana:
+  enabled: true
+  # Priorité de survie (cf. ../priorityclasses) : infra ops.
+  priorityClassName: cluster-infra
+  # App plugin Pyroscope : ajoute l'entrée « Profiles » dans le menu de gauche (UI
+  # Explore Profiles, flamegraphes, vue Diff). Sans lui, la datasource Pyroscope
+  # n'est atteignable que par Explore. cf. pyroscope-values.yaml (optionnel).
+  plugins:
+    - grafana-pyroscope-app
+  # Mot de passe admin : Secret grafana-admin-credentials (cf. kube/monitoring/README.md).
+  admin:
+    existingSecret: grafana-admin-credentials
+    userKey: admin-user
+    passwordKey: admin-password
+  persistence:
+    enabled: true
+    storageClassName: longhorn
+    size: 5Gi
+  # --- Onglet "Alerting" de Grafana branché sur l'Alertmanager du stack ---
+  # Câblé NATIVEMENT par le chart (pas de datasource à écrire à la main) :
+  #   - alertmanager.enabled : crée la datasource Alertmanager → l'onglet
+  #     Alerting > "Active notifications"/Silences lit les alertes firing/pending
+  #     et les silences DEPUIS cet Alertmanager (pas les alertes "Grafana-managed").
+  #   - extraJsonData sur la datasource Prometheus : manageAlerts=true +
+  #     alertmanagerUid → l'onglet "Alert rules" montre les ~33 règles Prometheus
+  #     (KubePodCrashLooping, PodContainerOOMKilled…) en lecture.
+  # handleGrafanaManagedAlerts=false : on NE déporte PAS l'envoi des notifs vers
+  # Grafana ; les notifications restent gérées par Alertmanager → ntfy (cf. bridge).
+  sidecar:
+    datasources:
+      extraJsonData:
+        manageAlerts: true
+        alertmanagerUid: alertmanager
+      alertmanager:
+        enabled: true
+        uid: alertmanager
+        handleGrafanaManagedAlerts: false
+  # La datasource Prometheus est auto-provisionnée par le chart.
+  # On ajoute Loki (logs), Tempo (traces) et Pyroscope (profils).
+  additionalDataSources:
+    - name: Loki
+      type: loki
+      uid: loki
+      access: proxy
+      url: http://loki.monitoring.svc.cluster.local:3100
+    - name: Tempo
+      type: tempo
+      uid: tempo
+      access: proxy
+      # API HTTP de Tempo = port 3200 (PAS 3100, qui est celui de Loki au-dessus).
+      url: http://tempo.monitoring.svc.cluster.local:3200
+    # Optionnel : ne sert que si Pyroscope est déployé (pyroscope-values.yaml).
+    # Sinon la datasource existe mais répond en erreur — sans effet sur le reste.
+    - name: Pyroscope
+      type: grafana-pyroscope-datasource
+      uid: pyroscope
+      access: proxy
+      # Pyroscope monolithique : Service `pyroscope` port 4040.
+      url: http://pyroscope.monitoring.svc.cluster.local:4040
+  # Exposition via Tailscale Ingress (../tailscale/ingress-dashboards.yaml).
+  ingress:
+    enabled: false
+  grafana.ini:
+    server:
+      # Adapter si ton tailnet diffère (MagicDNS : grafana.<tailnet>.ts.net).
+      root_url: https://grafana.tailnet-xxxx.ts.net
+
+  # --- Dashboards en plus de ceux livrés par défaut par kube-prometheus-stack ---
+  # Provisionnés au démarrage (init container Grafana qui télécharge le JSON).
+  # On utilise l'URL "revisions/latest/download" de grafana.com (pas de revision à
+  # épingler) et les JSON du repo Cilium (version alignée sur le chart : 1.20.2).
+  # Couvre les trous des dashboards par défaut : logs, cert-manager, Longhorn,
+  # Cilium/Hubble, et un Node Exporter plus complet.
+  #
+  # /!\ Chaque dashboard a besoin de SA source de métriques (voir README) :
+  #   - cert-manager  -> ServiceMonitor (cert-manager-values.yaml)
+  #   - Longhorn      -> ServiceMonitor (longhorn-servicemonitor.yaml)
+  #   - Cilium/Hubble -> métriques activées (cilium-values.yaml)
+  dashboardProviders:
+    dashboardproviders.yaml:
+      apiVersion: 1
+      providers:
+        - name: default
+          orgId: 1
+          folder: ""
+          type: file
+          disableDeletion: false
+          editable: true
+          options:
+            path: /var/lib/grafana/dashboards/default
+  dashboards:
+    default:
+      node-exporter-full:
+        url: https://grafana.com/api/dashboards/1860/revisions/latest/download
+        datasource: Prometheus
+      # "Kubernetes / Views / Pods" : restarts par conteneur, raison du dernier
+      # arrêt (OOMKilled), état waiting (CrashLoopBackOff). Source = kube-state-
+      # metrics (déjà scrappé). Les dashboards "Compute Resources" par défaut ne
+      # montrent QUE cpu/mem, pas les restarts → ce trou est comblé ici.
+      kube-views-pods:
+        url: https://grafana.com/api/dashboards/15760/revisions/latest/download
+        datasource: Prometheus
+      # "Alerts - Overview" : ce qui brûle MAINTENANT (firing/pending + counts par
+      # sévérité). Source = métrique ALERTS (Prometheus) + scrape de l'Alertmanager
+      # (ServiceMonitor alertmanager livré par le chart). Complète l'onglet Alerting.
+      alerts-overview:
+        url: https://grafana.com/api/dashboards/4181/revisions/latest/download
+        datasource: Prometheus
+      # "Prometheus Alerts" : HISTORIQUE des alertes (ALERTS pending+firing dans le
+      # temps), utile pour régler les seuils / voir ce qui a flappé.
+      alerts-history:
+        url: https://grafana.com/api/dashboards/11098/revisions/latest/download
+        datasource: Prometheus
+      loki-kubernetes-logs:
+        url: https://grafana.com/api/dashboards/15141/revisions/latest/download
+        datasource: Loki
+      cert-manager:
+        url: https://grafana.com/api/dashboards/20340/revisions/latest/download
+        datasource: Prometheus
+      longhorn:
+        url: https://grafana.com/api/dashboards/17626/revisions/latest/download
+        datasource: Prometheus
+      mongodb:
+        # "MongoDB Overview" (Percona). Source : sidecar mongodb-exporter du
+        # chart Bitnami (ServiceMonitor "mongodb"), lancé en --compatible-mode
+        # pour exposer les métriques mongodb_mongod_* attendues ici.
+        # Alternatives si panneaux vides : 7353 / 12079 (cf. README).
+        url: https://grafana.com/api/dashboards/2583/revisions/latest/download
+        datasource: Prometheus
+      # --- Dashboards MongoDB supplémentaires (exporter Percona) ---
+      # Tous provisionnés pour comparaison ; chacun cible le schéma de l'exporter
+      # Percona (mongodb_ss_* + mongodb_mongod_* via --compatible-mode). Aucun ne
+      # descend au PAR-COLLECTION (mongodb_top_*) — pour ça, panneaux custom/PMM.
+      mongodb-k8s: # "MongoDB Dashboard" — pensé k8s + exporter Percona
+        url: https://grafana.com/api/dashboards/20867/revisions/latest/download
+        datasource: Prometheus
+      mongodb-opstree: # "Opstree MongoDB" — replica set, exporter Percona
+        url: https://grafana.com/api/dashboards/16490/revisions/latest/download
+        datasource: Prometheus
+      mongodb-fork: # "MongoDB" — fork calé sur l'exporter Percona
+        url: https://grafana.com/api/dashboards/14997/revisions/latest/download
+        datasource: Prometheus
+      mongodb-instance-summary: # fork des dashboards Percona (Prometheus pur)
+        url: https://grafana.com/api/dashboards/14547/revisions/latest/download
+        datasource: Prometheus
+      mongodb-profiler: # slow queries (mongodb-profiler-exporter, port 9179)
+        url: https://grafana.com/api/dashboards/20387/revisions/latest/download
+        datasource: Prometheus
+      # Redis (kube/systems/redis) : dashboard livré par redis_exporter, épinglé sur
+      # la MÊME version que le sidecar (v1.93.0) → schéma de métriques aligné.
+      redis:
+        url: https://raw.githubusercontent.com/oliver006/redis_exporter/v1.93.0/contrib/grafana_prometheus_redis_dashboard.json
+        datasource: Prometheus
+      cilium-agent:
+        url: https://raw.githubusercontent.com/cilium/cilium/v1.20.2/install/kubernetes/cilium/files/cilium-agent/dashboards/cilium-dashboard.json
+        datasource: Prometheus
+      cilium-operator:
+        url: https://raw.githubusercontent.com/cilium/cilium/v1.20.2/install/kubernetes/cilium/files/cilium-operator/dashboards/cilium-operator-dashboard.json
+        datasource: Prometheus
+      hubble:
+        url: https://raw.githubusercontent.com/cilium/cilium/v1.20.2/install/kubernetes/cilium/files/hubble/dashboards/hubble-dashboard.json
+        datasource: Prometheus

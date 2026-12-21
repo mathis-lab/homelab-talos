@@ -1,0 +1,22 @@
+# Redirection globale HTTP -> HTTPS (équivalent du ssl-redirect par défaut
+# d'ingress-nginx). Attachée UNIQUEMENT au listener HTTP/80 du Gateway.
+#
+# Sans hostnames -> s'applique à tout le trafic HTTP. Le challenge ACME HTTP-01
+# de cert-manager (chemin /.well-known/acme-challenge/...) reste prioritaire car
+# son match de chemin est plus spécifique que ce "/" implicite.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: https-redirect
+  namespace: kube-system
+spec:
+  parentRefs:
+    - name: cilium-gateway
+      namespace: kube-system
+      sectionName: http
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301

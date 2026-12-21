@@ -1,0 +1,4 @@
+# Déploiement CI de la brique (kube/deploy/README.md) : appliqué au merge sur main par kube-deploy.yml.
+mode: auto
+manifests:
+  - priorityclasses.yaml

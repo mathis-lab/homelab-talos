@@ -1,0 +1,12 @@
+# Namespace d'opencode, appliqué par la CI kube-deploy (cluster-admin) avec le reste de l'app.
+# `restricted` : le pod tourne
+# en uid 10001, sans capabilities ni élévation de privilèges (cf. opencode.yaml).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: opencode
+  labels:
+    app.kubernetes.io/part-of: opencode
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

@@ -1,0 +1,131 @@
+# kubernetes-mcp-server : serveur MCP kubectl en ÉCRITURE, joint uniquement par le Pomerium partagé
+# (../mcp-auth), qui porte l'OAuth du connecteur Claude. Parle à l'API server avec le ServiceAccount mcp-kube,
+# dont les droits (./rbac.yaml) bornent tout ; la config ci-dessous n'en est qu'une deuxième couche.
+#
+# Pas de bearer entre Pomerium et le serveur (Pomerium retire l'en-tête Authorization sur une route MCP) :
+# seul le pod Pomerium de mcp-auth peut joindre le port MCP (CiliumNetworkPolicy mcp-kube).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubernetes-mcp-server
+  namespace: mcp-kube
+data:
+  config.toml: |
+    port = "8000"
+    # /healthz (et /metrics) sur un port à part : les sondes du kubelet n'ont pas accès au port MCP.
+    metrics_port = "8081"
+    cluster_provider_strategy = "in-cluster"
+    # Défaut `passthrough` : un en-tête Authorization entrant serait transmis tel quel à l'API server.
+    # Pomerium le retire aujourd'hui, mais ne pas en dépendre : toujours le jeton du ServiceAccount.
+    cluster_auth_mode = "kubeconfig"
+    # Un seul réplica derrière Pomerium : pas de session à retrouver après un redémarrage.
+    stateless = true
+    # Écriture : create/update/delete, scale, pods_run… bornés par le RBAC (namespaces applicatifs).
+    # Repasser en lecture seule : read_only = true.
+    read_only = false
+    disable_destructive = false
+    # Pas de `helm` : helm stocke ses releases dans des Secrets, refusés au compte.
+    toolsets = ["core"]
+    # Outils exposés à Claude, réduits au strict nécessaire (chaque schéma d'outil coûte du contexte à chaque
+    # session). Le travail courant passe par `pods_exec` dans le pod ops-toolbox (../ops-toolbox : kubectl,
+    # helm, talosctl, hubble). Les autres outils restent le plan B quand ce pod est absent ou cassé :
+    # le trouver, lire ses logs/événements, le recréer (pods_delete), lire un objet, l'état du node.
+    # Rendre un outil = l'ajouter ici + bumper mcp-kube/config-rev.
+    enabled_tools = [
+      "pods_list_in_namespace", "pods_exec", "pods_log", "pods_delete",
+      "events_list", "resources_get",
+      "nodes_top", "nodes_log", "nodes_stats_summary",
+    ]
+
+    # Déjà refusé par le RBAC ; empêche en plus le serveur de tenter l'appel.
+    [[denied_resources]]
+    group = ""
+    version = "v1"
+    kind = "Secret"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubernetes-mcp-server
+  namespace: mcp-kube
+  labels:
+    app.kubernetes.io/name: kubernetes-mcp-server
+    app.kubernetes.io/instance: mcp-kube
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kubernetes-mcp-server
+      app.kubernetes.io/instance: mcp-kube
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kubernetes-mcp-server
+        app.kubernetes.io/instance: mcp-kube
+      annotations:
+        # Changer la config = bumper cette valeur (ou rollout restart) : le TOML n'est lu qu'au démarrage.
+        mcp-kube/config-rev: "2"
+    spec:
+      serviceAccountName: mcp-kube
+      priorityClassName: cluster-infra
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kubernetes-mcp-server
+          image: quay.io/containers/kubernetes_mcp_server:v0.0.67
+          args:
+            - --config=/etc/kubernetes-mcp-server/config.toml
+          ports:
+            - name: http
+              containerPort: 8000
+            - name: healthz
+              containerPort: 8081
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/kubernetes-mcp-server
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: kubernetes-mcp-server
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubernetes-mcp-server
+  namespace: mcp-kube
+spec:
+  selector:
+    app.kubernetes.io/name: kubernetes-mcp-server
+    app.kubernetes.io/instance: mcp-kube
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http

@@ -1,0 +1,74 @@
+# Isolation réseau d'opencode — CiliumNetworkPolicy (default-deny + allowlist).
+#
+# POURQUOI : l'agent exécute dans CE pod le code qu'il écrit et installe des dépendances
+# tierces. Même modèle qu'OpenHands : il voit le LLM, le DNS et internet, pas le reste
+# du cluster.
+#
+#   kube/systems/deploy.sh apply opencode
+#
+# Diagnostic d'un flux bloqué :
+#   kubectl -n kube-system exec ds/cilium -- hubble observe --namespace opencode --verdict DROPPED --last 50
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: opencode-isolation
+  namespace: opencode
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: opencode
+
+  ingress:
+    # 1) UI depuis le tailnet — UNIQUEMENT le proxy de l'Ingress Tailscale de CE ns.
+    #    Le contrôle d'accès des humains se fait dans l'ACL (tag:k8s → admins only).
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: tailscale
+            k8s:tailscale.com/managed: "true"
+            k8s:tailscale.com/parent-resource-ns: opencode
+      toPorts:
+        - ports:
+            - port: "4096"
+              protocol: TCP
+    # 2) Sondes du kubelet (node local).
+    - fromEntities:
+        - host
+
+  egress:
+    # 1) DNS interne (CoreDNS).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    # 2) LLM : passerelle vers l'Ollama du PC (../ollama/ollama-pc.yaml) et l'Ollama du cluster.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ollama
+            k8s:app: ollama-pc-http
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ollama
+            k8s:app: ollama
+      toPorts:
+        - ports:
+            - port: "11434"
+              protocol: TCP
+    # 3) Internet : GitHub (HTTPS + SSH), npm (paquets @ai-sdk/* chargés au démarrage, LSP),
+    #    pip, models.dev (catalogue de modèles), docs.
+    #    ⚠️ `world` inclut le LAN (cf. devbox/networkpolicy.yaml pour le fermer).
+    - toEntities:
+        - world
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "80"
+              protocol: TCP
+            - port: "22"
+              protocol: TCP
+    # 4) (VOLONTAIREMENT ABSENT) kube-apiserver, bases (MongoDB/Redis), monitoring, MCP kube.

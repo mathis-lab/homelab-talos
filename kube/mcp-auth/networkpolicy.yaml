@@ -1,0 +1,77 @@
+# Pomerium n'accepte que le Gateway et ne joint que les serveurs MCP qu'il sert (un bloc par route de
+# ./pomerium-config.yaml) + world:443 (Google, document CIMD de claude.ai). Chaque serveur MCP n'accepte en
+# retour que ce Pomerium (CNP dans son propre namespace).
+# Diagnostic : kubectl -n kube-system exec ds/cilium -- hubble observe --namespace mcp-auth --verdict DROPPED --last 50
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: pomerium
+  namespace: mcp-auth
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: pomerium
+      app.kubernetes.io/instance: pomerium
+  ingress:
+    # Trafic public via le Gateway Cilium (Envoy : identité réservée `ingress`, y compris en hostNetwork).
+    - fromEntities:
+        - ingress
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+    # Sondes du kubelet (tcpSocket).
+    - fromEntities:
+        - host
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: mcp-kube
+            app.kubernetes.io/name: kubernetes-mcp-server
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: mcp-monitoring
+            app.kubernetes.io/name: mcp-grafana
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: mcp-browser
+            app.kubernetes.io/name: playwright-mcp
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: n8n
+            app: n8n-mcp
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: mcp-dns
+            app.kubernetes.io/name: mcp-dns
+        # Serveurs MCP des projets dédiés (leur CNP d'entrée est dans leur repo).
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: portfolio
+            app.kubernetes.io/name: mcp-fuel
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: legidata
+            app.kubernetes.io/name: legidata-mcp
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: legidata
+            app.kubernetes.io/name: legidata-mcp-sql
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+    # Google (connexion) et claude.ai (document CIMD). `world` exclut le cluster (mais inclut le LAN).
+    - toEntities:
+        - world
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP

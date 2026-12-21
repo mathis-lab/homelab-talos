@@ -1,0 +1,94 @@
+# App de test ultra simple (nginx + page HTML via ConfigMap).
+# But : valider le routing réseau (Cilium/Gateway) et la terminaison TLS.
+# Aucune image custom à builder.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-html
+  namespace: demo
+data:
+  index.html: |
+    <!doctype html>
+    <html lang="fr">
+      <head>
+        <meta charset="utf-8" />
+        <title>Talos homelab - test</title>
+        <style>
+          body { font-family: system-ui, sans-serif; background:#0f172a; color:#e2e8f0;
+                 display:flex; min-height:100vh; align-items:center; justify-content:center; margin:0 }
+          .card { text-align:center; padding:2rem 3rem; border:1px solid #334155; border-radius:12px; background:#1e293b }
+          h1 { margin:0 0 .5rem }
+          code { color:#38bdf8 }
+        </style>
+      </head>
+      <body>
+        <div class="card">
+          <h1>✅ It works</h1>
+          <p>Cilium + Gateway API + cert-manager</p>
+          <p>Servi par <code>nginx</code> sur Talos</p>
+        </div>
+      </body>
+    </html>
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: demo
+  labels:
+    app: web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      priorityClassName: systems-important   # survie > monitoring/tailscale (cf. ../../priorityclasses)
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          ports:
+            - containerPort: 80
+          volumeMounts:
+            - name: html
+              mountPath: /usr/share/nginx/html
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 64Mi
+      volumes:
+        - name: html
+          configMap:
+            name: web-html
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: demo
+  labels:
+    app: web
+spec:
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: 80

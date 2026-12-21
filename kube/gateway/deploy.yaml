@@ -1,0 +1,7 @@
+# Déploiement CI de la brique (kube/deploy/README.md).
+# MANUEL (workflow_dispatch) : le Gateway porte la demo ET les connecteurs MCP (Pomerium) ; un listener cassé
+# coupe l'accès de Claude au cluster. Changement = PR, puis lancement explicite du workflow sur `gateway`.
+mode: manual
+manifests:
+  - gateway.yaml
+  - https-redirect.yaml

@@ -1,0 +1,134 @@
+# Samba — drive perso sur le HDD 8 To (/var/mnt/hdd), en lecteur réseau SMB.
+#
+# Prérequis (admin, cf. README) : user volume Talos `hdd`, PV samba-drive (kube/hdd/),
+# ns `samba` et Secret `samba-credentials` (HORS git).
+#
+# Accès : \\samba.<tailnet>.ts.net\drive (Windows) / smb://samba.<tailnet>.ts.net/drive
+#   Service samba-ext dans ../../tailscale/expose-tcp.yaml (tag:k8s, admins only).
+#   Pas d'autre exposition. Pas de chiffrement SMB : le lien tailnet est en WireGuard.
+#
+# POURQUOI dockurr/samba : image Alpine maintenue, suit les versions de Samba, config
+# par variables (un partage, un utilisateur) — pas d'AD, pas de découverte WS-Discovery.
+# L'état Samba (passdb) est recréé à chaque démarrage depuis le Secret : pas de PVC d'état.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: samba
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: samba-drive
+  namespace: samba
+spec:
+  storageClassName: local-hdd
+  volumeName: samba-drive
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 7Ti
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: samba
+  namespace: samba
+  labels:
+    app: samba
+spec:
+  replicas: 1
+  # Un seul smbd sur le disque à la fois (cf. lesson.md #41).
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: samba
+  template:
+    metadata:
+      labels:
+        app: samba
+    spec:
+      priorityClassName: systems-important # cf. ../../priorityclasses
+      automountServiceAccountToken: false
+      initContainers:
+        # Dossiers d'usage à la racine du disque, au propriétaire du partage (1000:1000).
+        # videos/ doit exister avant que Jellyfin monte son PV (kube/hdd/jellyfin-media.yaml).
+        - name: dirs
+          image: dockurr/samba:4.23.10@sha256:2a0452a12b7a244a22f18d0f233101bb8d4952b5500ae263905e3b9dad3bf2ae
+          command: ["sh", "-c", "mkdir -p /shared/videos && chown 1000:1000 /shared /shared/videos"]
+          volumeMounts:
+            - name: drive
+              mountPath: /shared
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+      containers:
+        - name: samba
+          # Tag + digest figés (bump = changement dédié, cf. kube/README.md § Versions).
+          image: dockurr/samba:4.23.10@sha256:2a0452a12b7a244a22f18d0f233101bb8d4952b5500ae263905e3b9dad3bf2ae
+          env:
+            - name: NAME
+              value: drive
+            # Propriétaire des fichiers écrits (la racine est chownée par l'initContainer).
+            - name: UID
+              value: "1000"
+            - name: GID
+              value: "1000"
+            - name: USER
+              valueFrom:
+                secretKeyRef:
+                  name: samba-credentials
+                  key: username
+            - name: PASS
+              valueFrom:
+                secretKeyRef:
+                  name: samba-credentials
+                  key: password
+          ports:
+            - name: smb
+              containerPort: 445
+          readinessProbe:
+            tcpSocket:
+              port: smb
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: smb
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          resources:
+            # smbd au repos ~30-50 Mi ; un process par client connecté. CPU élastique.
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: drive
+              mountPath: /shared
+      volumes:
+        - name: drive
+          persistentVolumeClaim:
+            claimName: samba-drive
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: samba
+  namespace: samba
+  labels:
+    app: samba
+spec:
+  type: ClusterIP
+  selector:
+    app: samba
+  ports:
+    - name: smb
+      port: 445
+      targetPort: smb

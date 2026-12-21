@@ -1,0 +1,83 @@
+# ops-toolbox : aucune entrée réseau (on y entre par `kubectl exec`, qui passe par l'API server et le kubelet,
+# pas par le réseau du pod). Sortie : DNS, kube-apiserver:6443, apid Talos du/des node(s):50000, relay Hubble,
+# github.com:22 (clone du repo), repos Helm en 443 (helm diff / upgrade). Ni le reste d'internet, ni les autres
+# pods, ni le LAN.
+# Diagnostic : kubectl -n kube-system exec ds/cilium -- hubble observe --namespace ops-toolbox --verdict DROPPED --last 50
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: ops-toolbox
+  namespace: ops-toolbox
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: ops-toolbox
+      app.kubernetes.io/instance: ops-toolbox
+  # Règle vide = deny par défaut en entrée, rien d'autorisé.
+  ingress:
+    - {}
+  egress:
+    # DNS, inspecté par le proxy DNS de Cilium (requis par toFQDNs ci-dessous).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              - matchPattern: "*"
+    # kubectl / helm.
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "6443"
+              protocol: TCP
+    # talosctl → apid (50000) des nodes. `host` = ce node, `remote-node` = les autres (multi-node).
+    # Rien d'autre sur les nodes (ni kubelet 10250, ni trustd 50001).
+    - toEntities:
+        - host
+        - remote-node
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "50000"
+              protocol: TCP
+    # hubble observe.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: hubble-relay
+      toPorts:
+        - ports:
+            - port: "4245"
+              protocol: TCP
+    # git fetch du repo talos (SSH, clé de déploiement en lecture).
+    - toFQDNs:
+        - matchName: github.com
+      toPorts:
+        - ports:
+            - port: "22"
+              protocol: TCP
+    # Repos Helm de image/Dockerfile (index + archives de charts, souvent servies par les releases GitHub) et
+    # charts OCI ghcr (clickhouse-operator). Nouveau repo = nouvelle ligne ici ET dans le Dockerfile.
+    - toFQDNs:
+        - matchName: helm.cilium.io
+        - matchName: charts.jetstack.io
+        - matchName: charts.longhorn.io
+        - matchName: pkgs.tailscale.com
+        - matchPattern: "*.github.io"
+        - matchName: github.com
+        - matchName: objects.githubusercontent.com
+        - matchName: release-assets.githubusercontent.com
+        - matchName: ghcr.io
+        - matchName: pkg-containers.githubusercontent.com
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP

@@ -1,0 +1,50 @@
+# Chaîne MCP : Gateway → Pomerium (../mcp-auth) → kubernetes-mcp-server → kube-apiserver, chaque maillon
+# n'acceptant que le précédent.
+# Diagnostic : kubectl -n kube-system exec ds/cilium -- hubble observe --namespace mcp-kube --verdict DROPPED --last 50
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: mcp-kube
+  namespace: mcp-kube
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: kubernetes-mcp-server
+      app.kubernetes.io/instance: mcp-kube
+  ingress:
+    # Pomerium partagé des connecteurs Claude (../mcp-auth).
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: mcp-auth
+            app.kubernetes.io/name: pomerium
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+    # Sondes du kubelet, sur /healthz seulement : le port MCP n'a pas d'authentification, et `host` couvre
+    # aussi les pods en hostNetwork du node (dont l'Envoy du Gateway).
+    - fromEntities:
+        - host
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    # API server seulement, port 6443 : l'entité kube-apiserver couvre les IP des control planes, dont le
+    # kubelet (10250) et apid Talos (50000), à ne pas ouvrir.
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "6443"
+              protocol: TCP
